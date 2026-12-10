@@ -6,3 +6,9 @@ vitastream:
   main:
     start: module_start
     stop: module_stop
+  libraries:
+    VitaStreamForDriver:
+      syscall: false
+      functions:
+        - vitastreamSerialGetEndpoints
+        - vitastreamSerialIsConnected

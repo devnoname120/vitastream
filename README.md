@@ -149,6 +149,13 @@ Both Vita archives contain a file named `vitastream.skprx`. Install only one.
 
 * [vitasdk](https://vitasdk.org/) is needed.
 
+### Serial port
+
+The device also has a CDC ACM serial port, which other kernel plugins can use
+to exchange data with the host while it streams: see `include/serial.h`. A
+plugin finds the functions with `module_get_export_func` and sends its own
+requests to the two endpoints. Nothing happens on the port otherwise.
+
 ### Video pipeline
 
 The current source build keeps one owned kernel conversion buffer and, with

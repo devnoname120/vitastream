@@ -9,13 +9,18 @@
  * descriptors whose logical numbers are remapped by SceUdcd. */
 #define VIDEO_ENDPOINT_INDEX 3
 #define VIDEO_ENDPOINT_ADDRESS 0x85
-#define OBS_DESCRIPTOR_BYTES (2 * USB_DT_INTERFACE_SIZE + 2 * USB_DT_ENDPOINT_SIZE)
+#define EXTRA_DESCRIPTOR_BYTES (2 * USB_DT_INTERFACE_SIZE + 2 * USB_DT_ENDPOINT_SIZE)
+#define EXTRA_INTERFACES 1
 #else
 #define VIDEO_ENDPOINT_INDEX 1
 #define VIDEO_ENDPOINT_ADDRESS 0x81
-#define OBS_DESCRIPTOR_BYTES 0
+/* The serial port takes the endpoints that the OBS build needs. */
+#define VITASTREAM_SERIAL
+#define EXTRA_DESCRIPTOR_BYTES (2 * USB_DT_INTERFACE_SIZE + 3 * USB_DT_ENDPOINT_SIZE + \
+	sizeof(serial_descriptors))
+#define EXTRA_INTERFACES 2
 #define VS_BCD_USB 0x0200
-#define VS_BCD_DEVICE 0x0100
+#define VS_BCD_DEVICE 0x0101 /* 1.01 added the serial port */
 #endif
 
 /*
@@ -36,6 +41,8 @@
 #define STREAM_INTERFACE		1
 #define AUDIO_CONTROL_INTERFACE		2
 #define AUDIO_STREAM_INTERFACE		3
+#define SERIAL_CONTROL_INTERFACE	4
+#define SERIAL_DATA_INTERFACE		5
 
 #define INTERFACE_CTRL_ID		0
 #define INPUT_TERMINAL_ID		1
@@ -144,7 +151,25 @@ static const unsigned char audio_endpoint_descriptors[] = {
 	0x00,						/* bmAttributes */
 	0x00,						/* bLockDelayUnits */
 	0x00, 0x00,					/* wLockDelay */
+
+#ifdef VITASTREAM_SERIAL
+	/* The serial port IAD, serialized before its first interface */
+	0x08, UAC_INTERFACE_ASSOCIATION_DESCRIPTOR_TYPE,
+	SERIAL_CONTROL_INTERFACE, 0x02,
+	0x02, 0x02, 0x00,				/* CDC, ACM */
+	0x00,						/* iFunction */
+#endif
 };
+
+#ifdef VITASTREAM_SERIAL
+/* CDC ACM functional descriptors: header, call management, ACM, union. */
+static const unsigned char serial_descriptors[] = {
+	0x05, 0x24, 0x00, 0x10, 0x01,
+	0x05, 0x24, 0x01, 0x00, SERIAL_DATA_INTERFACE,
+	0x04, 0x24, 0x02, 0x02,
+	0x05, 0x24, 0x06, SERIAL_CONTROL_INTERFACE, SERIAL_DATA_INTERFACE,
+};
+#endif
 
 _Static_assert(sizeof(interface_association_descriptor) == 8,
 	"unexpected UVC IAD size");
@@ -154,7 +179,12 @@ _Static_assert(sizeof(audio_control_descriptors) == 30,
 	"unexpected UAC AudioControl descriptor size");
 _Static_assert(sizeof(audio_streaming_descriptors) == 18,
 	"unexpected UAC AudioStreaming descriptor size");
-_Static_assert(sizeof(audio_endpoint_descriptors) == 9,
+#ifdef VITASTREAM_SERIAL
+#define SERIAL_IAD_BYTES 8
+#else
+#define SERIAL_IAD_BYTES 0
+#endif
+_Static_assert(sizeof(audio_endpoint_descriptors) == 9 + SERIAL_IAD_BYTES,
 	"unexpected UAC endpoint extension size");
 
 DECLARE_UVC_HEADER_DESCRIPTOR(1);
@@ -329,6 +359,10 @@ struct SceUdcdEndpoint endpoints[] = {
 #ifdef VITASTREAM_OBS_USB
 	{USB_ENDPOINT_IN, 3, 0, 0},
 	{USB_ENDPOINT_IN, 4, 0, 0},
+#else
+	{USB_ENDPOINT_IN, 3, 0, 0},
+	{USB_ENDPOINT_OUT, 4, 0, 0},
+	{USB_ENDPOINT_IN, 5, 0, 0},
 #endif
 };
 
@@ -337,7 +371,7 @@ static
 struct SceUdcdInterface interface = {
 	.expectNumber		= -1,
 	.interfaceNumber	= 0,
-	.numInterfaces		= 4 + (OBS_DESCRIPTOR_BYTES != 0)
+	.numInterfaces		= 4 + EXTRA_INTERFACES
 };
 
 /* String descriptors */
@@ -404,6 +438,32 @@ struct SceUdcdEndpointDescriptor endpdesc_hi[] = {
 	 USB_ENDPOINT_TYPE_INTERRUPT, VS_PACKET, 1, NULL, 0},
 	{USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, USB_ENDPOINT_IN | 4,
 	 USB_ENDPOINT_TYPE_BULK, 512, 0, NULL, 0},
+#else
+	/* Serial port */
+	{
+		USB_DT_ENDPOINT_SIZE,
+		USB_DT_ENDPOINT,
+		USB_ENDPOINT_IN | 0x03,
+		USB_ENDPOINT_TYPE_INTERRUPT,
+		16,				/* wMaxPacketSize */
+		0x09,				/* bInterval */
+	},
+	{
+		USB_DT_ENDPOINT_SIZE,
+		USB_DT_ENDPOINT,
+		USB_ENDPOINT_OUT | 0x04,
+		USB_ENDPOINT_TYPE_BULK,
+		0x200,				/* wMaxPacketSize */
+		0x00,				/* bInterval */
+	},
+	{
+		USB_DT_ENDPOINT_SIZE,
+		USB_DT_ENDPOINT,
+		USB_ENDPOINT_IN | 0x05,
+		USB_ENDPOINT_TYPE_BULK,
+		0x200,				/* wMaxPacketSize */
+		0x00,				/* bInterval */
+	},
 #endif
 	{
 		0,
@@ -489,6 +549,35 @@ struct SceUdcdInterfaceDescriptor interdesc_hi[] = {
 	 0xff, VS_SUBCLASS, VS_PROTOCOL, 0, NULL, NULL, 0},
 	{USB_DT_INTERFACE_SIZE, USB_DT_INTERFACE, VS_INTERFACE, 1, 2,
 	 0xff, VS_SUBCLASS, VS_PROTOCOL, 0, &endpdesc_hi[2], NULL, 0},
+#else
+	{	/* Serial port: communication interface */
+		USB_DT_INTERFACE_SIZE,
+		USB_DT_INTERFACE,
+		SERIAL_CONTROL_INTERFACE,
+		0,
+		1,
+		0x02,				/* bInterfaceClass: CDC */
+		0x02,				/* bInterfaceSubClass: ACM */
+		0,
+		0,
+		&endpdesc_hi[2],
+		(unsigned char *)serial_descriptors,
+		sizeof(serial_descriptors)
+	},
+	{	/* Serial port: data interface */
+		USB_DT_INTERFACE_SIZE,
+		USB_DT_INTERFACE,
+		SERIAL_DATA_INTERFACE,
+		0,
+		2,
+		0x0A,				/* bInterfaceClass: CDC data */
+		0,
+		0,
+		0,
+		&endpdesc_hi[3],
+		NULL,
+		0
+	},
 #endif
 	{
 		0
@@ -504,6 +593,9 @@ struct SceUdcdInterfaceSettings settings_hi[] = {
 	{&interdesc_hi[3], 0, 2},
 #ifdef VITASTREAM_OBS_USB
 	{&interdesc_hi[5], 0, 2},
+#else
+	{&interdesc_hi[5], 0, 1},
+	{&interdesc_hi[6], 0, 1},
 #endif
 };
 
@@ -518,7 +610,7 @@ struct SceUdcdInterfaceSettings settings_hi[] = {
 	 sizeof(audio_streaming_descriptors) +				\
 	 sizeof(audio_endpoint_descriptors))
 
-_Static_assert(UAC_CONFIG_DESCRIPTOR_LENGTH == 388,
+_Static_assert(UAC_CONFIG_DESCRIPTOR_LENGTH == 388 + SERIAL_IAD_BYTES,
 	"unexpected source configuration descriptor length");
 
 /* Hi-Speed configuration descriptor */
@@ -526,8 +618,8 @@ static
 struct SceUdcdConfigDescriptor confdesc_hi = {
 	USB_DT_CONFIG_SIZE,
 	USB_DT_CONFIG,
-	UAC_CONFIG_DESCRIPTOR_LENGTH + OBS_DESCRIPTOR_BYTES,
-	4 + (OBS_DESCRIPTOR_BYTES != 0),	/* bNumInterfaces */
+	UAC_CONFIG_DESCRIPTOR_LENGTH + EXTRA_DESCRIPTOR_BYTES,
+	4 + EXTRA_INTERFACES,	/* bNumInterfaces */
 	1,			/* bConfigurationValue */
 	0,			/* iConfiguration */
 	0x80,			/* bmAttributes */
@@ -595,6 +687,32 @@ struct SceUdcdEndpointDescriptor endpdesc_full[] = {
 	 USB_ENDPOINT_TYPE_INTERRUPT, 64, 1, NULL, 0},
 	{USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, USB_ENDPOINT_IN | 4,
 	 USB_ENDPOINT_TYPE_BULK, 64, 0, NULL, 0},
+#else
+	/* Serial port */
+	{
+		USB_DT_ENDPOINT_SIZE,
+		USB_DT_ENDPOINT,
+		USB_ENDPOINT_IN | 0x03,
+		USB_ENDPOINT_TYPE_INTERRUPT,
+		16,				/* wMaxPacketSize */
+		0x10,				/* bInterval */
+	},
+	{
+		USB_DT_ENDPOINT_SIZE,
+		USB_DT_ENDPOINT,
+		USB_ENDPOINT_OUT | 0x04,
+		USB_ENDPOINT_TYPE_BULK,
+		0x40,				/* wMaxPacketSize */
+		0x00,				/* bInterval */
+	},
+	{
+		USB_DT_ENDPOINT_SIZE,
+		USB_DT_ENDPOINT,
+		USB_ENDPOINT_IN | 0x05,
+		USB_ENDPOINT_TYPE_BULK,
+		0x40,				/* wMaxPacketSize */
+		0x00,				/* bInterval */
+	},
 #endif
 	{
 		0,
@@ -680,6 +798,35 @@ struct SceUdcdInterfaceDescriptor interdesc_full[] = {
 	 0xff, VS_SUBCLASS, VS_PROTOCOL, 0, NULL, NULL, 0},
 	{USB_DT_INTERFACE_SIZE, USB_DT_INTERFACE, VS_INTERFACE, 1, 2,
 	 0xff, VS_SUBCLASS, VS_PROTOCOL, 0, &endpdesc_full[2], NULL, 0},
+#else
+	{	/* Serial port: communication interface */
+		USB_DT_INTERFACE_SIZE,
+		USB_DT_INTERFACE,
+		SERIAL_CONTROL_INTERFACE,
+		0,
+		1,
+		0x02,				/* bInterfaceClass: CDC */
+		0x02,				/* bInterfaceSubClass: ACM */
+		0,
+		0,
+		&endpdesc_full[2],
+		(unsigned char *)serial_descriptors,
+		sizeof(serial_descriptors)
+	},
+	{	/* Serial port: data interface */
+		USB_DT_INTERFACE_SIZE,
+		USB_DT_INTERFACE,
+		SERIAL_DATA_INTERFACE,
+		0,
+		2,
+		0x0A,				/* bInterfaceClass: CDC data */
+		0,
+		0,
+		0,
+		&endpdesc_full[3],
+		NULL,
+		0
+	},
 #endif
 	{
 		0
@@ -695,6 +842,9 @@ struct SceUdcdInterfaceSettings settings_full[] = {
 	{&interdesc_full[3], 0, 2},
 #ifdef VITASTREAM_OBS_USB
 	{&interdesc_full[5], 0, 2},
+#else
+	{&interdesc_full[5], 0, 1},
+	{&interdesc_full[6], 0, 1},
 #endif
 };
 
@@ -703,8 +853,8 @@ static
 struct SceUdcdConfigDescriptor confdesc_full = {
 	USB_DT_CONFIG_SIZE,
 	USB_DT_CONFIG,
-	UAC_CONFIG_DESCRIPTOR_LENGTH + OBS_DESCRIPTOR_BYTES,
-	4 + (OBS_DESCRIPTOR_BYTES != 0),	/* bNumInterfaces */
+	UAC_CONFIG_DESCRIPTOR_LENGTH + EXTRA_DESCRIPTOR_BYTES,
+	4 + EXTRA_INTERFACES,	/* bNumInterfaces */
 	1,			/* bConfigurationValue */
 	0,			/* iConfiguration */
 	0x80,			/* bmAttributes */

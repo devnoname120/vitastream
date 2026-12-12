@@ -10,6 +10,9 @@
 #define VS_SUBCLASS 0x56
 #define VS_PROTOCOL 2
 #define VS_DRAIN 0x53
+#define VS_REQUEST_60 0x54
+/* Only the low 16 bits carry the hardware vcount. */
+#define VS_TIMING_60 (1u << 16)
 #define VS_MAGIC 0x31545356u /* VST1 */
 #define VS_WIDTH 960u
 #define VS_HEIGHT 544u

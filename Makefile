@@ -20,6 +20,7 @@ ifeq ($(DIAGNOSTIC), 1)
 endif
 
 ifeq ($(OBS_USB), 1)
+	OBJS += src/panel_timing.o
 	CFLAGS += -DVITASTREAM_OBS_USB
 endif
 

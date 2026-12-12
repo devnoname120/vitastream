@@ -8,7 +8,7 @@ BUILD_DIR ?= .build
 
 test: $(BUILD_DIR)/usb-descriptors $(BUILD_DIR)/obs-usb
 
-$(BUILD_DIR)/obs-usb: test_obs_usb.c ../src/video.c ../include/video.h ../include/obs_usb.h ../obs/assemble.h ../obs/receiver.h | $(BUILD_DIR)
+$(BUILD_DIR)/obs-usb: test_obs_usb.c ../src/video.c ../include/video.h ../include/panel_timing.h ../include/obs_usb.h ../obs/assemble.h ../obs/receiver.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include -DUVC_FRAMEBUFFER_COUNT=1 -DVITASTREAM_OBS_USB test_obs_usb.c ../src/video.c -o $@
 
 $(BUILD_DIR)/usb-descriptors.inc: ../src/main.c extract_capture.py | $(BUILD_DIR)

@@ -114,6 +114,10 @@ static int stream(libusb_context *usb, libusb_device_handle *dev, const struct p
 	rc = libusb_set_interface_alt_setting(dev, VS_INTERFACE, 1);
 	if (rc)
 		goto done;
+	/* Old firmware can ignore this request. Only a device stamp confirms
+	 * that the panel timing actually changed. */
+	if (receiver->request_60)
+		libusb_control_transfer(dev, 0x21, VS_REQUEST_60, 60, VS_INTERFACE, NULL, 0, 250);
 	for (int i = 0; i < 2 * DEPTH && !s->error; i++)
 		s->error = submit(s, s->reads[i]);
 	while (!s->error && receiver->running(receiver->context)) {

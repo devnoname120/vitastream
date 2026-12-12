@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "video.h"
+#include "panel_timing.h"
 #include "../obs/assemble.h"
 
 static SceUdcdEndpoint webcam, interrupt, bulk;
@@ -86,8 +87,48 @@ static void prepare(void)
 	memcpy(b.frame->data, expected, VS_IMAGE_BYTES);
 }
 
+static void test_panel_cadence(void)
+{
+	assert(vs_video_period(65535) == 16683333);
+	assert(vs_video_period(VS_TIMING_60) == 16666666);
+	for (unsigned i = 0; i < sizeof(vs_panels) / sizeof(*vs_panels); i++) {
+		const struct vs_panel *p = &vs_panels[i];
+		uint32_t mode[14];
+		memcpy(mode, p->mode, sizeof(mode));
+		mode[2] = 0x81000000;
+		assert(vs_panel_matches(p, mode));
+		uint32_t width = mode[5], height = mode[6], area = width * height;
+		mode[6]--;
+		assert(!vs_panel_matches(p, mode)); /* never stack a second change */
+		mode[6]++;
+		assert(vs_line_counts(p, 0) == width * 3);
+		assert(vs_line_counts(p, 1) == (width - 2) * 3);
+		assert(mode[8] > VS_H_TRIM);
+		assert(width - mode[8] - mode[9] - mode[10] == 960);
+		assert(mode[6] - mode[11] - mode[12] - mode[13] == 544);
+
+		/* Model the driver's integer scaling and one-line correction. */
+		assert((uint64_t)area * (p->divisor + 1) <= UINT32_MAX);
+		uint32_t extra = area * (p->divisor + 1) / p->divisor - area;
+		assert(extra && extra < width);
+		unsigned lines = 0, remainder = 0;
+		for (unsigned frame = 0; frame < width; frame++) {
+			remainder += extra;
+			lines += height;
+			if (remainder >= width) {
+				remainder -= width;
+				lines++;
+			}
+		}
+		assert(!remainder && lines == area + extra);
+		double hz = (60000.0 / 1001.0) * area / lines * width / (width - VS_H_TRIM);
+		assert(hz > 59.9999 && hz < 60.0001);
+	}
+}
+
 int main(void)
 {
+	test_panel_cadence();
 	struct vs_receiver sink = {.frame = received};
 	assert(uvc_video_init(&webcam) == 0);
 	uvc_video_set_obs_endpoints(&interrupt, &bulk);

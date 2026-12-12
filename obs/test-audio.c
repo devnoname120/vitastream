@@ -97,6 +97,20 @@ int main(int argc, char **argv)
 
 	obs_source_t *source = obs_source_create("vitastream_usb", "Test", NULL, NULL);
 	assert(source && (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO));
+	obs_properties_t *props = obs_source_properties(source);
+	obs_property_t *mode = obs_properties_get(props, "panel_60");
+	assert(mode && obs_property_get_type(mode) == OBS_PROPERTY_BOOL);
+	obs_properties_destroy(props);
+	obs_data_t *settings = obs_source_get_settings(source);
+	assert(!obs_data_get_bool(settings, "panel_60"));
+	obs_data_release(settings);
+	settings = obs_data_create();
+	obs_data_set_bool(settings, "panel_60", true);
+	obs_source_update(source, settings);
+	obs_data_release(settings);
+	settings = obs_source_get_settings(source);
+	assert(obs_data_get_bool(settings, "panel_60"));
+	obs_data_release(settings);
 	obs_source_set_audio_mixers(source, 0);
 	obs_source_load(source);
 	assert(obs_source_get_audio_mixers(source) == 0x3f);
@@ -108,6 +122,6 @@ int main(int argc, char **argv)
 	obs_source_release(source);
 	obs_wait_for_destroy_queue();
 	obs_shutdown();
-	puts("VitaStream OBS stereo, timestamps, queue capacity and mixer migration passed");
+	puts("VitaStream OBS stereo, timestamps, queue capacity, mixer migration and panel mode passed");
 	return 0;
 }

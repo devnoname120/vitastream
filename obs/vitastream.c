@@ -14,10 +14,11 @@ struct capture {
 	uint64_t retry_audio;
 	pthread_t worker;
 	atomic_bool shutdown;
-	atomic_bool visible;
+	atomic_bool visible, request_60;
+	bool session_60;
 	struct obs_source_frame frame;
 	struct vs_stamp last;
-	uint64_t epoch, origin, ticks;
+	uint64_t epoch, origin, elapsed;
 	unsigned frames, gaps, repeats, lost;
 	uint8_t first[VS_IMAGE_BYTES];
 };
@@ -25,7 +26,8 @@ struct capture {
 static bool running(void *context)
 {
 	struct capture *c = context;
-	return !atomic_load(&c->shutdown) && atomic_load(&c->visible);
+	return !atomic_load(&c->shutdown) && atomic_load(&c->visible) &&
+		c->session_60 == atomic_load(&c->request_60);
 }
 
 static void output(struct capture *c, const uint8_t *pixels, uint64_t timestamp)
@@ -40,6 +42,13 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 {
 	struct capture *c = context;
 	uint64_t now = os_gettime_ns();
+	bool at_60 = (stamp->vblank & VS_TIMING_60) != 0;
+	if (c->session_60 && (!c->frames || ((stamp->vblank ^ c->last.vblank) & VS_TIMING_60))) {
+		if (at_60)
+			blog(LOG_INFO, "[VitaStream] Vita confirmed 60 Hz panel mode");
+		else
+			blog(LOG_WARNING, "[VitaStream] 60 Hz unconfirmed, using the Vita's 59.94 Hz cadence");
+	}
 	/* SceDisplayGetVcountInternal returns the low 16 bits. */
 	uint16_t step = (uint16_t)(stamp->vblank - c->last.vblank);
 	if (c->frames) {
@@ -58,23 +67,21 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 		/* Prime libobs with two complete frames. Once primed, the async
 		 * source's timestamp queue absorbs jitter without a second timer. */
 		c->origin = now;
-		c->ticks = 0;
+		c->elapsed = 0;
 		memcpy(c->first, pixels, VS_IMAGE_BYTES);
 		c->frames++;
 		return;
 	}
-	if (!c->ticks) {
+	if (!c->elapsed) {
 		/* libobs tests the next timestamp with a strict ">" comparison.
 		 * Give the first tick 1 ns of lead so equality does not cause an
 		 * extra display of the first image. */
 		output(c, c->first, c->origin + 1);
 	}
-	c->ticks += step;
-	/* 1001/60000 s per scan, including scans where the game drew nothing.
-	 * A gap in device vcounts leaves a gap on the presentation timeline. */
-	const uint64_t period = 1000000000ULL * 1001 / 60000; /* same floor as libobs */
-	uint64_t pts = c->origin + c->ticks * period;
-	output(c, pixels, pts);
+	/* Match libobs's integer period. Keep a continuous timeline even if
+	 * the console falls back to stock timing during a session. */
+	c->elapsed += step * vs_video_period(stamp->vblank);
+	output(c, pixels, c->origin + c->elapsed);
 	c->frames++;
 }
 
@@ -82,7 +89,7 @@ static void service_audio(void *context)
 {
 	struct capture *c = context;
 	if (c->audio) {
-		if (c->ticks)
+		if (c->elapsed)
 			vs_audio_pump(c->audio, c->source, c->epoch, c->origin);
 	} else if (os_gettime_ns() >= c->retry_audio) {
 		c->audio = vs_audio_start();
@@ -100,16 +107,20 @@ static void service_audio(void *context)
 static void *worker(void *context)
 {
 	struct capture *c = context;
-	struct vs_receiver receiver = {c, running, receive_frame, service_audio};
+	struct vs_receiver receiver = {
+		.context = c, .running = running, .frame = receive_frame, .service = service_audio
+	};
 	pthread_setname_np("VitaStream USB");
 	int previous = 0;
 	while (!atomic_load(&c->shutdown)) {
+		c->session_60 = atomic_load(&c->request_60);
+		receiver.request_60 = c->session_60;
 		if (!running(c)) {
 			os_sleep_ms(30);
 			continue;
 		}
 		c->frames = c->gaps = c->repeats = c->lost = 0;
-		c->ticks = 0;
+		c->elapsed = 0;
 		c->retry_audio = 0;
 		int rc = vs_receive(&receiver);
 		vs_audio_stop(c->audio);
@@ -131,7 +142,6 @@ static void *worker(void *context)
 
 static void *create(obs_data_t *settings, obs_source_t *source)
 {
-	(void)settings;
 	struct capture *c = bzalloc(sizeof(*c));
 	c->source = source;
 	/* Use the same relative timeline for both streams. Absolute host
@@ -140,6 +150,7 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 	c->epoch = os_gettime_ns();
 	atomic_init(&c->shutdown, false);
 	atomic_init(&c->visible, false);
+	atomic_init(&c->request_60, obs_data_get_bool(settings, "panel_60"));
 	c->frame.width = VS_WIDTH;
 	c->frame.height = VS_HEIGHT;
 	c->frame.linesize[0] = c->frame.linesize[1] = VS_WIDTH;
@@ -192,6 +203,24 @@ static void save(void *context, obs_data_t *settings)
 	obs_data_set_int(settings, "audio_version", 1);
 }
 
+static obs_properties_t *properties(void *context)
+{
+	(void)context;
+	obs_properties_t *props = obs_properties_create();
+	obs_property_t *mode = obs_properties_add_bool(props, "panel_60",
+		"60.000 Hz Vita display while capturing (experimental)");
+	obs_property_set_long_description(mode,
+		"Use 60 FPS in OBS Settings → Video for this mode. Leave unchecked for 59.94 FPS. "
+		"Requires a matching VitaStream kernel plugin. Switching restarts capture.");
+	return props;
+}
+
+static void update(void *context, obs_data_t *settings)
+{
+	struct capture *c = context;
+	atomic_store(&c->request_60, obs_data_get_bool(settings, "panel_60"));
+}
+
 static const char *name(void *unused)
 {
 	(void)unused;
@@ -204,6 +233,8 @@ static struct obs_source_info input = {
 	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE,
 	.get_name = name,
 	.create = create,
+	.get_properties = properties,
+	.update = update,
 	.destroy = destroy,
 	.load = load,
 	.save = save,

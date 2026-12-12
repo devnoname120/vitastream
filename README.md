@@ -101,8 +101,9 @@ coverage matrix and validation commands.
 
 The optional [VitaStream USB source for macOS OBS](obs/README.md) sends the
 native 960×544 NV12 image over two USB endpoints at the display cadence
-(about 59.94 Hz). It captures 48 kHz stereo USB audio in the same OBS
-source and requires the matching Vita build.
+(59.94 Hz by default, with an [optional 60 FPS mode](obs/README.md#60-fps-on-a-60-hz-or-120-hz-monitor)).
+It captures 48 kHz stereo USB audio in the same OBS source and requires
+the matching Vita build.
 
 The standard webcam offers these modes.
 

@@ -1,6 +1,7 @@
 # VitaStream USB for OBS on macOS
 
-This OBS source captures the Vita's 960×544 display at approximately 59.94 Hz.
+This OBS source captures the Vita's 960×544 display at its stock 59.94 Hz
+or an optional 60.000 Hz.
 The Vita sends the same uncompressed NV12 bytes it produces for the webcam.
 All USB reads and frame assembly run inside OBS. No companion application
 or virtual camera is required.
@@ -32,6 +33,32 @@ The source reports full-range BT.601 NV12. OBS applies its own color
 conversion, scaling and recording settings downstream. A lossy recording
 preset can still introduce encoding artifacts.
 
+## 60 FPS on a 60 Hz or 120 Hz monitor
+
+The source defaults to the Vita's stock timing. To use the experimental
+60 FPS mode, install both plugins from this version and make two changes
+before recording.
+
+1. In **Settings → Video**, choose **60 FPS**. This sets the OBS output
+   rate for the whole profile.
+2. In **VitaStream USB → Properties**, check **60.000 Hz Vita display
+   while capturing (experimental)**. Changing this setting restarts
+   the video and audio session.
+
+The checkbox controls the physical refresh cadence while the source is
+visible. The plugin requests the mode each time it opens the device.
+VitaStream uses the cadence confirmed by the Vita in each frame. Older
+plugins and unrecognized display configurations fall back to stock timing.
+The OBS log reports whether the console confirmed 60 Hz.
+
+To return to 59.94, clear the checkbox and set OBS to **59.94 FPS**.
+Hiding the source, closing capture or disconnecting USB restores stock
+timing. If the panel flickers or shifts, clear the checkbox. Avoid running
+other panel refresh overrides at the same time.
+
+The regular webcam keeps its existing modes. Games that limit their own
+rendering speed can still show the same image over several refreshes.
+
 ## Build and install
 
 Use the project's VitaSDK toolchain. From the repository root, rebuild the
@@ -62,6 +89,37 @@ The installer writes only the plugin bundle under
 `~/Library/Application Support/obs-studio/plugins/vitastream.plugin`.
 To uninstall, quit OBS and remove that bundle. To restore the original
 USB layout, rebuild the Vita plugin without `OBS_USB=1` and reboot.
+
+## Panel timing
+
+The 60 Hz request is optional and applies only to the OBS interface.
+On supported internal panels the driver shortens horizontal blanking by
+two pixel periods per line. It uses the display controller's fractional
+line accumulator to add a blank line on selected refreshes. This gives
+an average of 60 Hz with the stock pixel clock, active area and minimum
+number of blank lines. Individual refresh periods can differ by one
+scanline (about 28 µs). OBS uses a uniform 60 FPS presentation interval.
+
+The driver checks the primary head, SceLowio module revision, active
+timing table, cached frame area and current timing registers before
+changing anything. It restores the timing on suspend. The Mac uses a
+flag in the frame stamp to select the corresponding video timestamps.
+The low 16 bits still hold the display counter.
+
+The first prototype shortened vertical blanking and produced visible
+flicker at the top of LiveArea. That approach was removed. The revised
+timing looked stable in LiveArea on the tested retail 3.65 unit. In a
+90-second run, all 5,400 refreshes were consecutive. The Vita counter
+and timestamps measured 60.000004 Hz, and the next stock session measured
+59.940379 Hz.
+
+A separate test used a single moving dot over a steady background and a
+stereo pulse every 64 refreshes. The installed OBS plugin delivered 3,694
+consecutive rendered pictures with no audio timestamp gaps. Audio followed
+the picture by about 1 ms across 58 cues. In another run with builds active,
+OBS repeated one picture despite continuous USB delivery. A test including
+an application switch also missed seven refreshes. Host load, application
+changes and independent hardware clocks can still affect pacing.
 
 ## Transport and timing
 

@@ -20,6 +20,9 @@
 #include "video.h"
 #include "settings.h"
 #include "usb_state.h"
+#ifdef VITASTREAM_OBS_USB
+#include "panel_timing.h"
+#endif
 
 #ifdef DEBUG
 
@@ -107,6 +110,7 @@ static atomic_int stream;
 #ifdef VITASTREAM_OBS_USB
 enum { STREAM_OBS = 2 };
 static atomic_int obs_draining;
+static atomic_int obs_timing_requested;
 #endif
 static atomic_uint uvc_capture_frame;
 static atomic_uint uvc_capture_interval = 166666;
@@ -380,6 +384,12 @@ static int uvc_udcd_process_request(int recipient, int arg, SceUdcdEP0DeviceRequ
 			if (req->bmRequestType == 0x21 && req->bRequest == VS_DRAIN &&
 			    !req->wLength && stream == STREAM_OBS)
 				obs_draining = 1;
+			if (req->bmRequestType == 0x21 && req->bRequest == VS_REQUEST_60 &&
+			    req->wIndex == VS_INTERFACE && req->wValue == 60 && !req->wLength &&
+			    stream == STREAM_OBS && !obs_draining && !uvc_usb_yielded) {
+				obs_timing_requested = 1;
+				ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+			}
 			break;
 #endif
 		case STREAM_INTERFACE:
@@ -439,6 +449,7 @@ static int uvc_udcd_change_setting(int interfaceNumber, int alternateSetting, in
 		if (alternateSetting == 1) {
 			if (atomic_exchange(&stream, 0))
 				uvc_video_cancel();
+			obs_timing_requested = 0;
 			obs_draining = 0;
 			uvc_capture_frame = 1;
 			uvc_capture_interval = FPS_TO_INTERVAL(60);
@@ -1102,7 +1113,9 @@ static int send_frame(unsigned int epoch)
 	if (obs) {
 		stamp.magic = VS_MAGIC;
 		stamp.sequence = ++sequence;
-		stamp.vblank = ksceDisplayGetVcountInternal(head);
+		stamp.vblank = (uint16_t)ksceDisplayGetVcountInternal(head);
+		if (vs_panel_active())
+			stamp.vblank |= VS_TIMING_60;
 		stamp.sample_us = (uint32_t)ksceKernelGetSystemTimeWide();
 	}
 #endif
@@ -1295,6 +1308,9 @@ static int uvc_thread(SceSize args, void *argp)
 		return callback_ret;
 	}
 
+#ifdef VITASTREAM_OBS_USB
+	vs_panel_init();
+#endif
 	while (uvc_thread_run) {
 		unsigned int out_bits;
 		int frame_attempted = 0;
@@ -1305,6 +1321,13 @@ static int uvc_thread(SceSize args, void *argp)
 
 		if (!uvc_thread_run)
 			break;
+#ifdef VITASTREAM_OBS_USB
+		/* All panel changes run on the worker, never in USB callbacks. */
+		int requested = stream == STREAM_OBS && !uvc_usb_yielded &&
+				!obs_draining && obs_timing_requested;
+		if (requested != vs_panel_active() && vs_panel_update(requested) < 0)
+			obs_timing_requested = 0;
+#endif
 		if (atomic_load(&g_mtp_stop_hook_uid) < 0 &&
 		    ksceKernelGetSystemTimeWide() >= mtp_hook_retry_after) {
 			uvc_install_mtp_handoff();
@@ -1349,6 +1372,13 @@ static int uvc_thread(SceSize args, void *argp)
 			uvc_video_finish_frame();
 			frame_attempted = 1;
 			video_progress = ret >= 0;
+#ifdef VITASTREAM_OBS_USB
+			/* An abandoned interface can leave an uncompleted DMA. */
+			if (ret == (int)0x80028005 && vs_panel_active()) {
+				obs_timing_requested = 0;
+				vs_panel_update(0);
+			}
+#endif
 			if (ret < 0 && ret != last_error) {
 				LOG("Error processing NV12 frame: 0x%08X\n", ret);
 				diagnostic_record("NV12 frame capture error", ret);
@@ -1380,6 +1410,9 @@ static int uvc_thread(SceSize args, void *argp)
 		}
 	}
 
+#ifdef VITASTREAM_OBS_USB
+	vs_panel_update(0);
+#endif
 	ksceDisplayUnregisterVblankStartCallback(display_vblank_cb_uid);
 	ksceKernelDeleteCallback(display_vblank_cb_uid);
 
@@ -1621,6 +1654,10 @@ int module_stop(SceSize argc, const void *args)
 	ksceKernelSetEventFlag(uvc_event_flag_id, 1);
 	if (ksceKernelWaitThreadEnd(uvc_thread_id, NULL, NULL) < 0)
 		return SCE_KERNEL_STOP_FAIL;
+#ifdef VITASTREAM_OBS_USB
+	if (vs_panel_term() < 0)
+		return SCE_KERNEL_STOP_FAIL;
+#endif
 	if (vitastream_screen_restore() < 0)
 		return SCE_KERNEL_STOP_FAIL;
 	if (uvc_video_release() < 0)

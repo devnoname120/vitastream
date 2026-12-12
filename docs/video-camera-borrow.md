@@ -11,9 +11,18 @@ recovery attempts and hook installation. Existing configuration files without
 this key use the default. Reboot after changing it. The published v2.3 binaries
 predate this backend.
 
-Native layout access is pinned to retail 3.60 SceCamera NID `EC26CAF9` and SceSysmem
-NID `3380B323`, with segment bounds and instruction checks. Unknown layouts or
-unavailable backing retain ordinary single-buffer capture.
+The backend requires one of these matched retail module pairs.
+
+| Firmware | SceCamera NID | SceSysmem NID |
+| --- | --- | --- |
+| 3.60 | `EC26CAF9` | `3380B323` |
+| 3.65 | `EE2FC65D` | `4DC73B57` |
+
+Both Camera images have identical executable code, data, relocation records
+and export addresses. The 3.65 Sysmem level-7 query uses the same 184-byte
+memory block information structure. The driver checks segment bounds and
+instruction signatures before installing hooks. Mixed pairs, unknown layouts
+and unavailable backing retain single-buffer capture.
 
 The borrowing thread holds the camera's existing control mutex while IFTU or
 USB can access its memory. Both camera clocks, both active-channel fields,
@@ -56,6 +65,65 @@ tests do not establish physical camera/USB behavior.
 Test receipts and immutable build provenance are kept in the local private
 `builds/video-camera-dram-2026-11-05/` artifact directory and corresponding
 `.git/video-camera-dram-2026-11-05/` investigation directory.
+
+## Retail 3.65 capture test
+
+On 12 December 2026 the regular build ran on a retail Vita with
+`lowmemory=off` and a direct rear USB connection to a Mac mini. A test
+application displayed the intended vblank and a separate frame number in
+two bands of pixels. The host decoded both bands from each NV12 sample
+delivered by AVFoundation and checked both counters modulo 65,536.
+
+At 896x504 with USB audio active, all 7,490 samples in a 125-second run
+decoded correctly. The vblank counter advanced from 3,732 to 11,221 and
+the frame number from 3,686 to 11,175. Every step was one, including the
+start of the capture. Presentation timestamps spanned 124.942 seconds,
+giving 59.9397 FPS. In a second test, all 2,875 samples were consecutive
+while the host opened and closed audio four times.
+
+These tests measure a running application with the camera idle.
+App launches and camera use can interrupt overlap. A separate run on an
+earlier build opened during launch had missing and repeated frame numbers.
+
+In separate instrumented runs on the same direct USB connection, the
+median USB duration was 15.04 ms at 896x504 and 17.39 ms at 960x544.
+The display period is about 16.68 ms. Native NV12 needs 783,372 bytes
+per transfer including the header, or 46.96 MB/s at the display rate.
+The measured native payload rate was 45.05 MB/s. Overlap hides conversion
+time but cannot make that transfer fit in one refresh. The regular build
+delivered 1,146 native samples in 19.94 seconds with 51 skipped numbers.
+A raw bulk comparison bypassing video conversion and UVC reached
+45.02 MB/s with eight chained device requests and 16 queued host reads.
+
+The [high-speed bulk transaction budget in USB 2.0, Table 5-10](https://www.alsa-project.org/files/pub/datasheets/usb/usb_20.pdf#page=82)
+allows 13 full 512-byte transactions per 125 µs microframe under ideal
+conditions. Native NV12 needs the equivalent of 11.46 full payloads per
+microframe. On this connection, two bulk IN endpoints combined reached
+45.052 MB/s, equivalent to 11.00. Reversing direction gave a similar
+rate. Changing only the data pattern from zeros to all ones lowered
+throughput to about 40.9 MB/s in both directions.
+
+The observed ceiling is shared by the bulk endpoints on this connection.
+The rate alone cannot distinguish host scheduling from device turnaround. The normal
+SceUdcd IN path starts one DMA descriptor for the full request. Queueing
+the next request earlier had negligible impact in the raw comparison.
+
+### Single-stream limit
+
+A separate raw test paired 10 bulk packets of 512 bytes with one scheduled
+896-byte interrupt packet. With zero-filled buffers, the two endpoints
+delivered 48.10 MB/s combined. The bulk endpoint contributed 40.94 MB/s
+and the interrupt endpoint 7.16 MB/s. Pseudorandom data gave 47.85 MB/s
+combined. Varying the scheduled traffic while timing only the bulk endpoint
+did not increase its rate above 45.05 MB/s.
+
+[UVC 1.5 section 2.4.3](https://cdck-file-uploads-global.s3.dualstack.us-west-2.amazonaws.com/nvidia/original/4X/7/f/f/7ff6c10d83d18060ad3fd0c816537e09314a0035.pdf#page=33)
+allows one bulk or isochronous data endpoint per video stream. A standard
+webcam client cannot merge the extra interrupt payload into that stream.
+A single high-speed isochronous endpoint is limited to 3,072 bytes per
+microframe, or 24.576 MB/s. With standard UVC and audio active, the native
+retest delivered 2,007 samples in 34.94 seconds with 88 missing source
+numbers. The regular build keeps the original single-stream NV12 format.
 
 ## Retail verification, 5 November 2026
 

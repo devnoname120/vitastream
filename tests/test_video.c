@@ -444,9 +444,7 @@ static struct {
 } video_streaming_descriptors = {
 	{{960, 544}, {896, 504}, {864, 488}, {480, 272}, {1280, 720}}
 };
-static struct {
-	unsigned char bFrameIndex, bFormatIndex;
-} uvc_probe_control_setting;
+static atomic_uint uvc_capture_frame, uvc_pacing_epoch;
 static atomic_int uvc_thread_run, stream, uvc_usb_yielded;
 
 typedef struct {
@@ -552,8 +550,8 @@ static void setup_capture(void)
 	capture.width = 960;
 	capture.height = 544;
 	capture.pitch = 1024;
-	uvc_probe_control_setting.bFrameIndex = 1;
-	uvc_probe_control_setting.bFormatIndex = FORMAT_INDEX_UNCOMPRESSED_NV12;
+	uvc_capture_frame = 1;
+	uvc_pacing_epoch = 1;
 	uvc_thread_run = stream = 1;
 }
 
@@ -563,8 +561,11 @@ static void change_capture_state(void)
 		stream = 0;
 	else if (capture.action == 1)
 		uvc_thread_run = 0;
-	else
-		uvc_probe_control_setting.bFrameIndex = 4;
+	else {
+		if (capture.action == 2)
+			uvc_capture_frame = 4;
+		uvc_pacing_epoch++; /* includes a same-mode restart */
+	}
 }
 
 static void advance_capture_source(void)
@@ -578,48 +579,60 @@ static void test_capture_source_lookup(void)
 		setup_capture();
 		capture.first_error = fallback == 1;
 		capture.first_empty = fallback == 2;
-		assert(send_frame() == 0);
+		assert(send_frame(uvc_pacing_epoch) == 0);
 		assert(capture.queries == (fallback ? 2 : 1));
 		assert(capture.conversions == 1 && mock.sends == 1);
 		teardown();
 	}
 	setup_capture();
 	capture.all_error = 1;
-	assert(send_frame() == MOCK_ERROR);
+	assert(send_frame(uvc_pacing_epoch) == MOCK_ERROR);
 	assert(capture.queries == 2 && capture.conversions == 0);
 	teardown();
 	setup_capture();
 	capture.all_empty = 1;
-	assert(send_frame() < 0);
+	assert(send_frame(uvc_pacing_epoch) < 0);
 	assert(capture.queries == 2 && capture.conversions == 0);
+	teardown();
+}
+
+static void test_capture_prime(void)
+{
+	setup_capture();
+	capture_prime();
+	assert(mock.alloc_calls && !capture.queries && !capture.conversions && !mock.sends);
+	assert(uvc_video_submit(0) == SCE_UDCD_ERROR_INVALID_ARGUMENT);
+	assert(send_frame(uvc_pacing_epoch) == 0 && mock.queued);
+	uvc_video_cancel();
+	uvc_pacing_epoch++;
+	capture_prime();
+	assert(!mock.queued && mock.sends == 1 && capture.queries == 1);
+	assert(send_frame(uvc_pacing_epoch) == 0 && mock.sends == 2);
 	teardown();
 }
 
 static void test_capture_invalid_modes(void)
 {
 	setup_capture();
-	uvc_probe_control_setting.bFrameIndex = 0;
-	assert(send_frame() < 0);
-	uvc_probe_control_setting.bFrameIndex = 6;
-	assert(send_frame() < 0);
-	uvc_probe_control_setting.bFrameIndex = 1;
-	uvc_probe_control_setting.bFormatIndex = 2;
-	assert(send_frame() < 0);
+	uvc_capture_frame = 0;
+	assert(send_frame(uvc_pacing_epoch) < 0);
+	uvc_capture_frame = 6;
+	assert(send_frame(uvc_pacing_epoch) < 0);
 	assert(!mock.alloc_calls && !capture.queries && !mock.sends);
 	teardown();
 }
 
 static void test_capture_state_changes_during_wait(void)
 {
-	for (int action = 0; action < 3; action++) {
+	for (int action = 0; action < 4; action++) {
 		setup_capture();
-		assert(send_frame() == 0);
+		assert(send_frame(uvc_pacing_epoch) == 0);
 		capture.action = action;
 		mock.on_wait = change_capture_state;
-		assert(send_frame() == 0);
+		assert(send_frame(uvc_pacing_epoch) == 0);
 		assert(mock.sends == 1 && !mock.queued);
 		if (action == 2) {
-			assert(send_frame() == 0);
+			assert(send_frame(uvc_pacing_epoch) == 0);
 			assert(mock.sends == 2);
 			assert(mock.queued->size == (int)(480u * 272u * 3u / 2u + 12u));
 		}
@@ -629,11 +642,11 @@ static void test_capture_state_changes_during_wait(void)
 
 static void test_capture_state_changes_during_submit(void)
 {
-	for (int action = 0; action < 3; action++) {
+	for (int action = 0; action < 4; action++) {
 		setup_capture();
 		capture.action = action;
 		mock.on_send = change_capture_state;
-		assert(send_frame() == 0);
+		assert(send_frame(uvc_pacing_epoch) == 0);
 		assert(mock.sends == 1 && mock.cancels == 1 && !mock.queued);
 		teardown();
 	}
@@ -642,10 +655,10 @@ static void test_capture_state_changes_during_submit(void)
 static void test_capture_samples_source_after_buffer_wait(void)
 {
 	setup_capture();
-	assert(send_frame() == 0);
-	uvc_probe_control_setting.bFrameIndex = 4;
+	assert(send_frame(uvc_pacing_epoch) == 0);
+	uvc_capture_frame = 4;
 	mock.on_wait = advance_capture_source;
-	assert(send_frame() == 0);
+	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(capture.queries == 2 && capture.conversions == 2);
 	assert(capture.source == 0x2000 && mock.sends == 2);
 	teardown();
@@ -658,7 +671,7 @@ static void test_capture_compat_surface_phase(void)
 	capture.height = 272;
 	capture.pitch = 512;
 	capture.resolver_error = 1;
-	assert(send_frame() == 0);
+	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(capture.resolver_calls == 1 && !capture.scanline_reads && !capture.delays);
 	assert(capture.queries == 1 && capture.conversions == 1);
 	teardown();
@@ -671,7 +684,7 @@ static void test_capture_compat_surface_phase(void)
 	memcpy(capture.scanlines, scanlines, sizeof(scanlines));
 	capture.scanline_count = sizeof(scanlines) / sizeof(scanlines[0]);
 	capture.on_delay = advance_capture_source;
-	assert(send_frame() == 0);
+	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(capture.resolver_calls == 1 && capture.scanline_reads == 5);
 	assert(capture.delays == 4 && capture.queries == 2);
 	assert(capture.converted_source == 0x2000 && capture.conversions == 1);
@@ -686,7 +699,7 @@ static void test_capture_compat_surface_phase(void)
 	memcpy(capture.scanlines, stopping_scanlines, sizeof(stopping_scanlines));
 	capture.scanline_count = sizeof(stopping_scanlines) / sizeof(stopping_scanlines[0]);
 	capture.on_delay = change_capture_state;
-	assert(send_frame() == 0);
+	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(capture.delays == 1 && !capture.conversions && !mock.sends);
 	teardown();
 
@@ -696,7 +709,7 @@ static void test_capture_compat_surface_phase(void)
 	capture.pitch = 512;
 	capture.scanlines[0] = 550;
 	capture.scanline_count = 1;
-	assert(send_frame() == (int)0x80028005);
+	assert(send_frame(uvc_pacing_epoch) == (int)0x80028005);
 	assert(capture.scanline_reads == 80 && capture.delays == 79);
 	assert(!capture.conversions && !mock.sends);
 	teardown();
@@ -706,16 +719,16 @@ static void test_capture_conversion_and_transfer_errors(void)
 {
 	setup_capture();
 	capture.convert_error = 1;
-	assert(send_frame() == MOCK_ERROR);
+	assert(send_frame(uvc_pacing_epoch) == MOCK_ERROR);
 	assert(mock.sends == 0);
 	teardown();
 	setup_capture();
-	assert(send_frame() == 0);
+	assert(send_frame(uvc_pacing_epoch) == 0);
 	mock.completion_code = MOCK_ERROR;
-	assert(send_frame() == MOCK_ERROR);
+	assert(send_frame(uvc_pacing_epoch) == MOCK_ERROR);
 	assert(mock.sends == 1 && !mock.queued);
 	mock.completion_code = 0;
-	assert(send_frame() == 0);
+	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(mock.sends == 2);
 	teardown();
 }
@@ -878,6 +891,7 @@ int main(void)
 	test_size_and_alignment();
 	test_resource_cleanup_failures();
 	test_capture_source_lookup();
+	test_capture_prime();
 	test_capture_invalid_modes();
 	test_capture_state_changes_during_wait();
 	test_capture_state_changes_during_submit();

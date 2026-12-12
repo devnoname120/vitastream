@@ -6,6 +6,17 @@ BUILD_DIR ?= .build
 
 .PHONY: test clean
 
+test: $(BUILD_DIR)/usb-descriptors $(BUILD_DIR)/obs-usb
+
+$(BUILD_DIR)/obs-usb: test_obs_usb.c ../src/video.c ../include/video.h ../include/obs_usb.h ../obs/assemble.h ../obs/receiver.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include -DUVC_FRAMEBUFFER_COUNT=1 -DVITASTREAM_OBS_USB test_obs_usb.c ../src/video.c -o $@
+
+$(BUILD_DIR)/usb-descriptors.inc: ../src/main.c extract_capture.py | $(BUILD_DIR)
+	python3 extract_capture.py --usb-descriptors ../src/main.c $@
+
+$(BUILD_DIR)/usb-descriptors: test_usb_descriptors.c $(BUILD_DIR)/usb-descriptors.inc | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(SANITIZERS) -I../include -I$(BUILD_DIR) test_usb_descriptors.c -o $@
+
 $(BUILD_DIR)/video-camera: test_video_camera.c test_video.c ../src/video.c ../include/video_camera.h ../include/video.h $(BUILD_DIR)/capture.inc | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include -I$(BUILD_DIR) -DUVC_FRAMEBUFFER_COUNT=2 -DUVC_VIDEO_KERNEL_POOL -DUVC_VIDEO_CAMERA_BORROW test_video_camera.c ../src/video.c -o $@
 
@@ -15,6 +26,8 @@ $(BUILD_DIR)/video-camera-backend: test_video_camera_backend.c ../src/video_came
 test: $(BUILD_DIR)/video-double $(BUILD_DIR)/video-single $(BUILD_DIR)/video-kernel-pool $(BUILD_DIR)/video-camera $(BUILD_DIR)/video-camera-backend $(BUILD_DIR)/shutdown $(BUILD_DIR)/pacing $(BUILD_DIR)/firmware $(BUILD_DIR)/startup $(BUILD_DIR)/conversion $(BUILD_DIR)/usb-recovery $(BUILD_DIR)/usb-start $(BUILD_DIR)/audio-backend $(BUILD_DIR)/config $(BUILD_DIR)/settings-oled $(BUILD_DIR)/settings-lcd $(BUILD_DIR)/audio-relay $(BUILD_DIR)/audio-route
 	$(BUILD_DIR)/video-double
 	$(BUILD_DIR)/video-single
+	$(BUILD_DIR)/usb-descriptors
+	$(BUILD_DIR)/obs-usb
 	$(BUILD_DIR)/video-kernel-pool
 	$(BUILD_DIR)/video-camera
 	$(BUILD_DIR)/video-camera-backend

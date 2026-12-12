@@ -3,6 +3,7 @@
 #include <psp2/kernel/error.h>
 #include <string.h>
 #include "uvc.h"
+#include "obs_usb.h"
 #include "video.h"
 #include "video_camera.h"
 #include "settings.h"
@@ -32,6 +33,23 @@ static struct {
 static SceUdcdEndpoint *video_endpoint;
 static SceUID completion_event = -1;
 static SceUdcdDeviceRequest request;
+#ifdef VITASTREAM_OBS_USB
+static SceUdcdEndpoint *obs_interrupt, *obs_bulk;
+static SceUdcdDeviceRequest interrupt_request;
+static unsigned int completion_mask = 1;
+
+void uvc_video_set_obs_endpoints(SceUdcdEndpoint *interrupt, SceUdcdEndpoint *bulk)
+{
+	obs_interrupt = interrupt;
+	obs_bulk = bulk;
+}
+
+static void interrupt_complete(SceUdcdDeviceRequest *req)
+{
+	(void)req;
+	ksceKernelSetEventFlag(completion_event, 2);
+}
+#endif
 static unsigned int allocated_size;
 static unsigned int buffer_count;
 static unsigned int next_buffer;
@@ -89,8 +107,15 @@ int uvc_video_wait(void)
 	if (!pending)
 		return 0;
 
+#ifdef VITASTREAM_OBS_USB
+	/* Wait for both DMA readers before returning either buffer to IFTU.
+	 * A failed second enqueue leaves just the first reader to drain. */
+	ret = ksceKernelWaitEventFlagCB(completion_event, completion_mask,
+		SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
+#else
 	ret = ksceKernelWaitEventFlagCB(completion_event, 1,
 		SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
+#endif
 	/* A timeout does not return ownership of the request or its DMA buffer. */
 	if (ret < 0)
 		return ret;
@@ -99,6 +124,10 @@ int uvc_video_wait(void)
 #ifdef UVC_VIDEO_CAMERA_BORROW
 	if (slots[pending_slot].borrowed)
 		video_camera_release();
+#endif
+#ifdef VITASTREAM_OBS_USB
+	if (completion_mask == 3 && interrupt_request.returnCode < 0)
+		return interrupt_request.returnCode;
 #endif
 	return request.returnCode;
 }
@@ -280,7 +309,7 @@ int uvc_video_prepare(unsigned int frame_size, struct uvc_video_buffer *buffer)
 	return 0;
 }
 
-int uvc_video_submit(int fid)
+static int submit_frame(int fid, const struct vs_stamp *stamp)
 {
 	struct uvc_frame *frame;
 	int ret;
@@ -308,6 +337,31 @@ int uvc_video_submit(int fid)
 		.onComplete = transfer_complete
 	};
 
+#ifdef VITASTREAM_OBS_USB
+	completion_mask = 1;
+	if (stamp) {
+		_Static_assert(offsetof(struct uvc_frame, data) == sizeof(*stamp),
+			"OBS prefix must end at the IFTU output");
+		_Static_assert((VS_IMAGE_BYTES + 16 + 4095u) / 4096u * 4096u >=
+			VS_BULK_BYTES + VS_INTERRUPT_BYTES, "suffix must fit allocation");
+		if (allocated_size != VS_IMAGE_BYTES || !obs_bulk || !obs_interrupt)
+			return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+		memcpy(frame, stamp, sizeof(*stamp));
+		memcpy(frame->data + allocated_size, stamp, sizeof(*stamp));
+		request.endpoint = obs_bulk;
+		request.data = (unsigned char *)frame + VS_INTERRUPT_BYTES;
+		request.size = VS_BULK_BYTES;
+		interrupt_request = (SceUdcdDeviceRequest){
+			.endpoint = obs_interrupt,
+			.data = frame,
+			.attributes = SCE_UDCD_DEVICE_REQUEST_ATTR_PHYCONT,
+			.size = VS_INTERRUPT_BYTES,
+			.onComplete = interrupt_complete
+		};
+	}
+#else
+	(void)stamp;
+#endif
 	pending = 1;
 	pending_slot = next_buffer;
 	ret = ksceUdcdReqSend(&request);
@@ -315,6 +369,16 @@ int uvc_video_submit(int fid)
 		pending = 0;
 		return ret;
 	}
+#ifdef VITASTREAM_OBS_USB
+	if (stamp) {
+		ret = ksceUdcdReqSend(&interrupt_request);
+		if (ret < 0) {
+			ksceUdcdReqCancelAll(obs_bulk);
+			return ret;
+		}
+		completion_mask = 3;
+	}
+#endif
 #ifdef UVC_VIDEO_CAMERA_BORROW
 	if (slots[next_buffer].borrowed) {
 		static int logged;
@@ -334,8 +398,26 @@ int uvc_video_submit(int fid)
 	return 0;
 }
 
+int uvc_video_submit(int fid)
+{
+	return submit_frame(fid, NULL);
+}
+
+#ifdef VITASTREAM_OBS_USB
+int uvc_video_submit_obs(const struct vs_stamp *stamp)
+{
+	return submit_frame(0, stamp);
+}
+#endif
+
 void uvc_video_cancel(void)
 {
+#ifdef VITASTREAM_OBS_USB
+	if (obs_bulk)
+		ksceUdcdReqCancelAll(obs_bulk);
+	if (obs_interrupt)
+		ksceUdcdReqCancelAll(obs_interrupt);
+#endif
 	if (video_endpoint)
 		ksceUdcdReqCancelAll(video_endpoint);
 }

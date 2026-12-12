@@ -14,6 +14,7 @@ mode.add_argument("--conversion", action="store_true")
 mode.add_argument("--usb-recovery", action="store_true")
 mode.add_argument("--audio-backend", action="store_true")
 mode.add_argument("--usb-start", action="store_true")
+mode.add_argument("--usb-descriptors", action="store_true")
 args = parser.parse_args()
 text = args.source.read_text()
 prefix = ""
@@ -35,6 +36,9 @@ if args.audio_backend:
         parts.append(text[start:text.index(end, start)])
     args.output.write_text("\n".join(parts))
     raise SystemExit(0)
+elif args.usb_descriptors:
+    begin = "static int uvc_serialize_config_hook("
+    end = "void _start()"
 elif args.usb_start:
     begin = "int uvc_start(void)\n{"
     end = "int uvc_stop(void)\n{"
@@ -51,7 +55,7 @@ elif args.shutdown:
     begin = "int module_stop(SceSize argc, const void *args)\n{"
     end = None
 elif args.pacing:
-    begin = "static int display_vblank_cb_func("
+    begin = "enum { UVC_EVENT_CAPTURE ="
     end = "static int uvc_thread("
     descriptors = args.source.parent.parent / "include" / "usb_descriptors.h"
     prefix = next(line for line in descriptors.read_text().splitlines()
@@ -61,7 +65,7 @@ elif args.controls:
     end = "void usb_ep0_req_recv_on_complete(SceUdcdDeviceRequest *req)\n{"
 else:
     begin = "#define SCE_DISPLAY_FOR_DRIVER_NID"
-    end = "static int display_vblank_cb_func("
+    end = "enum { UVC_EVENT_CAPTURE ="
 if text.count(begin) != 1 or (end and text.count(end) != 1):
     raise SystemExit("Function boundaries changed; update the test extraction.")
 start = text.index(begin)

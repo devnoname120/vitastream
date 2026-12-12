@@ -104,6 +104,11 @@ static SceUID uvc_thread_id;
 static SceUID uvc_event_flag_id;
 static atomic_int uvc_thread_run;
 static atomic_int stream;
+#ifdef VITASTREAM_OBS_USB
+enum { STREAM_OBS = 2 };
+static atomic_int obs_draining;
+#endif
+static atomic_uint uvc_capture_frame;
 static atomic_uint uvc_capture_interval = 166666;
 static atomic_uint uvc_pacing_epoch;
 static atomic_int uvc_recover_pending;
@@ -192,6 +197,15 @@ static void uvc_handle_video_streaming_req_recv(const SceUdcdEP0DeviceRequest *r
 	case UVC_VS_COMMIT_CONTROL:
 		switch (req->bRequest) {
 		case UVC_SET_CUR:
+#ifdef VITASTREAM_OBS_USB
+			if (stream == STREAM_OBS)
+				return;
+#endif
+			/* A bulk reader can close without an explicit stop. Retire
+			 * the old request even on a same-mode restart. Do not force
+			 * an endpoint reset from the control completion callback. */
+			if (atomic_exchange(&stream, 0))
+				uvc_video_cancel();
 			uvc_probe_control_setting.bFormatIndex = streaming_control->bFormatIndex;
 			uvc_probe_control_setting.bFrameIndex = streaming_control->bFrameIndex;
 			uvc_probe_control_setting.dwFrameInterval = streaming_control->dwFrameInterval;
@@ -199,6 +213,9 @@ static void uvc_handle_video_streaming_req_recv(const SceUdcdEP0DeviceRequest *r
 			    uvc_probe_control_setting.bFormatIndex,
 			    uvc_probe_control_setting.bmFramingInfo);
 
+			atomic_store_explicit(&uvc_capture_frame,
+				streaming_control->bFormatIndex == FORMAT_INDEX_UNCOMPRESSED_NV12 ?
+				streaming_control->bFrameIndex : 0, memory_order_relaxed);
 			atomic_store_explicit(&uvc_capture_interval,
 				streaming_control->dwFrameInterval, memory_order_relaxed);
 			atomic_fetch_add_explicit(&uvc_pacing_epoch, 1, memory_order_release);
@@ -292,11 +309,9 @@ static void uvc_handle_video_abort(void)
 {
 	LOG("uvc_handle_video_abort\n");
 
-	if (stream) {
-		stream = 0;
-
-		ksceUdcdClearFIFO(&endpoints[1]);
-		ksceUdcdReqCancelAll(&endpoints[1]);
+	if (atomic_exchange(&stream, 0)) {
+		ksceUdcdClearFIFO(&endpoints[VIDEO_ENDPOINT_INDEX]);
+		uvc_video_cancel();
 	}
 }
 
@@ -306,7 +321,7 @@ static void uvc_handle_set_interface(const SceUdcdEP0DeviceRequest *req)
 
 	/* MAC OS sends Set Interface Alternate Setting 0 command after
 	 * stopping to stream. This application needs to stop streaming. */
-	if ((req->wIndex == STREAM_INTERFACE) && (req->wValue == 0))
+	if (stream == 1 && req->wIndex == STREAM_INTERFACE && req->wValue == 0)
 		uvc_handle_video_abort();
 }
 
@@ -320,8 +335,8 @@ static void uvc_handle_clear_feature(const SceUdcdEP0DeviceRequest *req)
 	 * has started. */
 	switch (req->wValue) {
 	case USB_FEATURE_ENDPOINT_HALT:
-		if ((req->wIndex & USB_ENDPOINT_ADDRESS_MASK) ==
-		    endpoints[1].endpointNumber) {
+		if (stream == 1 && (req->wIndex & USB_ENDPOINT_ADDRESS_MASK) ==
+		    endpoints[VIDEO_ENDPOINT_INDEX].endpointNumber) {
 			uvc_handle_video_abort();
 		}
 		break;
@@ -358,6 +373,15 @@ static int uvc_udcd_process_request(int recipient, int arg, SceUdcdEP0DeviceRequ
 				break;
 			}
 			break;
+#ifdef VITASTREAM_OBS_USB
+		case VS_INTERFACE:
+			/* Leave the in-flight pair readable before the host closes
+			 * the interface. SceUdcd cannot always abort busy DMA. */
+			if (req->bmRequestType == 0x21 && req->bRequest == VS_DRAIN &&
+			    !req->wLength && stream == STREAM_OBS)
+				obs_draining = 1;
+			break;
+#endif
 		case STREAM_INTERFACE:
 			uvc_handle_video_streaming_req(req);
 			break;
@@ -400,6 +424,34 @@ static int uvc_udcd_change_setting(int interfaceNumber, int alternateSetting, in
 {
 	LOG("uvc_udcd_change %d %d\n", interfaceNumber, alternateSetting);
 
+#ifdef VITASTREAM_OBS_USB
+	/* SET_INTERFACE is broadcast to processRequest with arg = -1.
+	 * SceUdcd already cancelled this alternate's DMA. Stop here before
+	 * the worker queues another webcam frame with no reader. */
+	if (interfaceNumber == STREAM_INTERFACE && alternateSetting == 0 && stream == 1) {
+		stream = 0;
+		if (uvc_thread_run)
+			ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+	}
+	if (interfaceNumber == VS_INTERFACE && !uvc_usb_yielded) {
+		/* SceUdcd cancels the old alternate's requests before changeSetting.
+		 * Publish the new mode only after invalidating any old capture. */
+		if (alternateSetting == 1) {
+			if (atomic_exchange(&stream, 0))
+				uvc_video_cancel();
+			obs_draining = 0;
+			uvc_capture_frame = 1;
+			uvc_capture_interval = FPS_TO_INTERVAL(60);
+			atomic_fetch_add(&uvc_pacing_epoch, 1);
+			stream = STREAM_OBS;
+		} else if (stream == STREAM_OBS) {
+			stream = 0;
+			uvc_video_cancel();
+		}
+		if (uvc_thread_run)
+			ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+	}
+#endif
 	if (interfaceNumber == AUDIO_STREAM_INTERFACE) {
 		if (alternateSetting == 1 && uvc_usb_yielded)
 			return SCE_UDCD_ERROR_DRIVER_IN_PROGRESS;
@@ -420,7 +472,7 @@ static int uvc_udcd_attach(int usb_version, void *user_data)
 {
 	LOG("uvc_udcd_attach %d\n", usb_version);
 
-	ksceUdcdClearFIFO(&endpoints[1]);
+	ksceUdcdClearFIFO(&endpoints[VIDEO_ENDPOINT_INDEX]);
 	uvc_audio_wanted = 0;
 	uvc_audio_attach_pending = 1;
 	uvc_audio_control_dirty = 1;
@@ -476,7 +528,7 @@ static int uvc_driver_stop(int size, void *p, void *user_data)
 
 static SceUdcdDriver uvc_udcd_driver = {
 	.driverName			= UVC_DRIVER_NAME,
-	.numEndpoints			= 3,
+	.numEndpoints			= sizeof(endpoints) / sizeof(endpoints[0]),
 	.endpoints			= endpoints,
 	.interface			= &interface,
 	.descriptor_hi			= &devdesc_hi,
@@ -992,15 +1044,43 @@ static int capture_wait_compat_surface(int head,
 	return (int)0x80028005;
 }
 
-static int send_frame(void)
+static int capture_current(unsigned int epoch)
 {
-	static int fid;
+	return uvc_thread_run && stream && !uvc_usb_yielded &&
+		epoch == atomic_load_explicit(&uvc_pacing_epoch, memory_order_acquire);
+}
+
+static int capture_prepare(struct uvc_video_buffer *buffer, int *width, int *height)
+{
 	const struct UVC_FRAME_UNCOMPRESSED(2) *frames =
 		video_streaming_descriptors.frames_uncompressed_nv12;
-	unsigned int frame_index = uvc_probe_control_setting.bFrameIndex;
-	unsigned int format_index = uvc_probe_control_setting.bFormatIndex;
-	unsigned int frame_count = sizeof(video_streaming_descriptors.frames_uncompressed_nv12) /
+	unsigned int index = atomic_load_explicit(&uvc_capture_frame, memory_order_relaxed);
+	unsigned int count = sizeof(video_streaming_descriptors.frames_uncompressed_nv12) /
 		sizeof(video_streaming_descriptors.frames_uncompressed_nv12[0]);
+
+	if (uvc_usb_yielded || index < 1 || index > count)
+		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+	*width = frames[index - 1].wWidth;
+	*height = frames[index - 1].wHeight;
+	return uvc_video_prepare(VIDEO_FRAME_SIZE_NV12(*width, *height), buffer);
+}
+
+static void capture_prime(void)
+{
+	struct uvc_video_buffer buffer;
+	int width, height;
+
+	/* Drain the old completion on the owning worker and do allocation and
+	 * camera validation before sampling the first frame. A failed prepare
+	 * is retried by send_frame on the next paced vblank. */
+	uvc_video_wait();
+	capture_prepare(&buffer, &width, &height);
+	uvc_video_finish_frame();
+}
+
+static int send_frame(unsigned int epoch)
+{
+	static int fid;
 	struct uvc_video_buffer buffer;
 	SceDisplayFrameBufInfo fb_info;
 	int ret, head, dst_width, dst_height;
@@ -1008,30 +1088,31 @@ static int send_frame(void)
 	uint64_t time1, time2, time3;
 #endif
 
-	if (uvc_usb_yielded || format_index != FORMAT_INDEX_UNCOMPRESSED_NV12 ||
-		frame_index < 1 || frame_index > frame_count)
-		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
-
-	dst_width = frames[frame_index - 1].wWidth;
-	dst_height = frames[frame_index - 1].wHeight;
-	ret = uvc_video_prepare(VIDEO_FRAME_SIZE_NV12(dst_width, dst_height), &buffer);
+	ret = capture_prepare(&buffer, &dst_width, &dst_height);
 	if (ret < 0)
 		return ret;
-	if (!uvc_thread_run || uvc_usb_yielded || !stream ||
-		frame_index != uvc_probe_control_setting.bFrameIndex ||
-		format_index != uvc_probe_control_setting.bFormatIndex)
+	if (!capture_current(epoch))
 		return 0;
 
 	head = ksceDisplayGetPrimaryHead();
+#ifdef VITASTREAM_OBS_USB
+	static unsigned int sequence;
+	const int obs = stream == STREAM_OBS;
+	struct vs_stamp stamp;
+	if (obs) {
+		stamp.magic = VS_MAGIC;
+		stamp.sequence = ++sequence;
+		stamp.vblank = ksceDisplayGetVcountInternal(head);
+		stamp.sample_us = (uint32_t)ksceKernelGetSystemTimeWide();
+	}
+#endif
 	ret = capture_query_framebuffer(head, &fb_info);
 	if (ret < 0)
 		return ret;
 	ret = capture_wait_compat_surface(head, &fb_info);
 	if (ret < 0)
 		return ret;
-	if (!uvc_thread_run || !stream ||
-		frame_index != uvc_probe_control_setting.bFrameIndex ||
-		format_index != uvc_probe_control_setting.bFormatIndex)
+	if (!capture_current(epoch))
 		return 0;
 	if (ret > 0) {
 		/* The producer may replace the surface while capture is phase-aligned. */
@@ -1053,26 +1134,47 @@ static int send_frame(void)
 	ret = uvc_video_wait();
 	if (ret < 0)
 		return ret;
-	if (!uvc_thread_run || uvc_usb_yielded || !stream ||
-		frame_index != uvc_probe_control_setting.bFrameIndex ||
-		format_index != uvc_probe_control_setting.bFormatIndex)
+	if (!capture_current(epoch))
 		return 0;
 
-	ret = uvc_video_submit(fid);
+#ifdef VITASTREAM_OBS_USB
+	if (obs)
+		ret = uvc_video_submit_obs(&stamp);
+	else
+#endif
+		ret = uvc_video_submit(fid);
 	if (ret < 0)
 		return ret;
 	fid ^= 1;
 
 	/* A stop can race the enqueue even after the pre-submit check. */
-	if (!uvc_thread_run || uvc_usb_yielded || !stream ||
-		frame_index != uvc_probe_control_setting.bFrameIndex ||
-		format_index != uvc_probe_control_setting.bFormatIndex)
+	if (!capture_current(epoch))
 		uvc_video_cancel();
 #ifdef DEBUG
 	time3 = ksceKernelGetSystemTimeWide();
 	LOG("NV12 CSC: %lldus prior xfer wait/queue: %lldus\n", time2 - time1, time3 - time2);
 #endif
 	return 0;
+}
+
+/* The callback runs on the video worker during callback-aware waits. Only
+ * a paced vblank can request a frame. USB and camera wakeups use bit 1. */
+enum { UVC_EVENT_CAPTURE = 4 };
+static unsigned int uvc_frame_epoch;
+
+static int capture_due(unsigned int events)
+{
+	return (events & UVC_EVENT_CAPTURE) &&
+		uvc_frame_epoch == atomic_load_explicit(&uvc_pacing_epoch, memory_order_acquire);
+}
+
+static int audio_control_due(int video_progress, int frame_attempted)
+{
+	/* Starting the monitor can block the worker across a display boundary.
+	 * Leave the request pending until USB owns the next frame. Stops,
+	 * attachment, audio-only use and stalled video must never wait for it. */
+	return frame_attempted || !video_progress || !stream ||
+		!uvc_audio_wanted || uvc_audio_attach_pending;
 }
 
 static int display_vblank_cb_func(int notifyId, int notifyCount, int notifyArg, void *common)
@@ -1114,7 +1216,8 @@ static int display_vblank_cb_func(int notifyId, int notifyCount, int notifyArg, 
 		/* Delayed callbacks must not generate a backlog of stale captures. */
 		if (phase >= period)
 			phase %= period;
-		ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+		uvc_frame_epoch = epoch;
+		ksceKernelSetEventFlag(uvc_event_flag_id, UVC_EVENT_CAPTURE);
 	}
 
 	return 0;
@@ -1125,6 +1228,7 @@ static int uvc_thread(SceSize args, void *argp)
 	SceUID display_vblank_cb_uid;
 	int start_result;
 	int video_progress = 0;
+	unsigned int primed_epoch = 0;
 	uint64_t mtp_hook_retry_after = 0;
 #if 0
 	/*
@@ -1193,8 +1297,9 @@ static int uvc_thread(SceSize args, void *argp)
 
 	while (uvc_thread_run) {
 		unsigned int out_bits;
+		int frame_attempted = 0;
 
-		int ret = ksceKernelWaitEventFlagCB(uvc_event_flag_id, 1,
+		int ret = ksceKernelWaitEventFlagCB(uvc_event_flag_id, 1 | UVC_EVENT_CAPTURE,
 			SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT,
 			&out_bits, (SceUInt32[]){1000000});
 
@@ -1218,7 +1323,6 @@ static int uvc_thread(SceSize args, void *argp)
 			if (uvc_usb_yielded)
 				continue;
 		}
-		uvc_apply_audio_control();
 		if (!stream) {
 			video_progress = 0;
 			uvc_video_cancel();
@@ -1226,10 +1330,24 @@ static int uvc_thread(SceSize args, void *argp)
 		}
 		uvc_recover_usb();
 		uac_audio_diagnostic_state();
-		if (ret == 0 && stream) {
+		unsigned int epoch = atomic_load_explicit(&uvc_pacing_epoch, memory_order_acquire);
+		if (stream && primed_epoch != epoch) {
+			primed_epoch = epoch;
+			capture_prime();
+#ifdef VITASTREAM_OBS_USB
+			if (stream == STREAM_OBS) {
+				/* Events accumulated during allocation describe old scans. */
+				ksceKernelCheckCallback();
+				ksceKernelClearEventFlag(uvc_event_flag_id, ~UVC_EVENT_CAPTURE);
+			}
+		} else if (stream == STREAM_OBS && obs_draining) {
+			uvc_video_wait();
+#endif
+		} else if (ret == 0 && stream && capture_due(out_bits)) {
 			static int last_error;
-			ret = send_frame();
+			ret = send_frame(uvc_frame_epoch);
 			uvc_video_finish_frame();
+			frame_attempted = 1;
 			video_progress = ret >= 0;
 			if (ret < 0 && ret != last_error) {
 				LOG("Error processing NV12 frame: 0x%08X\n", ret);
@@ -1242,6 +1360,8 @@ static int uvc_thread(SceSize args, void *argp)
 				uvc_video_cancel();
 			uvc_video_release();
 		}
+		if (audio_control_due(video_progress, frame_attempted))
+			uvc_apply_audio_control();
 		/* A bulk host may stop reading without sending a clean UVC stop.
 		 * Release panel blanking after capture stalls instead of leaving
 		 * the handheld dark indefinitely on a retained request. */
@@ -1362,20 +1482,20 @@ static int uvc_serialize_config_hook(const SceUdcdConfigDescriptor *config_descr
 
 	ret = TAI_CONTINUE(int, g_udcd_config_hook_ref, config_descriptor, desc_data);
 
-	/*
-	 * SceUdcd doesn't use the extra and extraLength members of the
-	 * SceUdcdConfigDescriptor struct, so we have to manually patch
-	 * it to add custom descriptors.
-	 */
-	if (ret >= 0 && dst->wTotalLength == config_descriptor->wTotalLength) {
+	/* Native cloning retains extra/extraLength but serialization skips their
+	 * bytes. Our declared total already reserves this space. Fill it only
+	 * for configurations carrying VitaStream's IAD pointer and length. */
+	if (ret >= 0 &&
+	    config_descriptor->extra == interface_association_descriptor &&
+	    config_descriptor->extraLength == sizeof(interface_association_descriptor) &&
+	    dst->wTotalLength == config_descriptor->wTotalLength) {
 		memmove(desc_data + USB_DT_CONFIG_SIZE + sizeof(interface_association_descriptor),
 			desc_data + USB_DT_CONFIG_SIZE,
-			config_descriptor->wTotalLength - USB_DT_CONFIG_SIZE);
+			config_descriptor->wTotalLength - USB_DT_CONFIG_SIZE -
+				sizeof(interface_association_descriptor));
 
 		memcpy(desc_data + USB_DT_CONFIG_SIZE, interface_association_descriptor,
 		       sizeof(interface_association_descriptor));
-
-		dst->wTotalLength += sizeof(interface_association_descriptor);
 
 		ksceKernelDcacheCleanRange(desc_data, dst->wTotalLength);
 	}
@@ -1420,8 +1540,8 @@ int module_start(SceSize argc, const void *args)
 		goto err_return;
 	}
 
-	/* The capture worker waits for bit 1; an external USB owner waits for
-	 * the handoff acknowledgement on bit 2. Both may wait concurrently. */
+	/* The worker waits for control and capture events. An external USB
+	 * owner can wait concurrently for the handoff acknowledgement. */
 	uvc_event_flag_id = ksceKernelCreateEventFlag("uvc_event_flag", SCE_EVENT_WAITMULTIPLE,
 						      0, NULL);
 	diagnostic_record("create uvc_event_flag", uvc_event_flag_id);
@@ -1430,12 +1550,15 @@ int module_start(SceSize argc, const void *args)
 		goto err_destroy_thread;
 	}
 
-	ret = uvc_video_init(&endpoints[1]);
+	ret = uvc_video_init(&endpoints[VIDEO_ENDPOINT_INDEX]);
 	uvc_video_set_wake_event(uvc_event_flag_id);
 	diagnostic_record("uvc_video_init", ret);
 	if (ret < 0)
 		goto err_delete_event_flag;
 
+#ifdef VITASTREAM_OBS_USB
+	uvc_video_set_obs_endpoints(&endpoints[1], &endpoints[4]);
+#endif
 	ret = uac_audio_init(&endpoints[2]);
 	diagnostic_record("uac_audio_init", ret);
 	if (ret < 0) {

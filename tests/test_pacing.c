@@ -6,6 +6,7 @@
 #include <string.h>
 #include "uvc.h"
 
+#define FORMAT_INDEX_UNCOMPRESSED_NV12 1
 #define LOG(...) ((void)0)
 
 typedef struct {
@@ -16,16 +17,25 @@ typedef struct {
 static struct uvc_streaming_control uvc_probe_control_setting;
 static struct { unsigned char buffer[64]; } pending_recv;
 static atomic_int stream, uvc_usb_yielded;
-atomic_uint uvc_capture_interval;
+static atomic_int uvc_audio_wanted, uvc_audio_attach_pending;
+atomic_uint uvc_capture_interval, uvc_capture_frame;
 atomic_uint uvc_pacing_epoch;
 static int uvc_event_flag_id = 42;
-static unsigned int signals;
+static unsigned int signals, events;
 
 static int ksceKernelSetEventFlag(int id, unsigned int bits)
 {
-	assert(id == uvc_event_flag_id && bits == 1);
+	assert(id == uvc_event_flag_id);
+	events |= bits;
 	signals++;
 	return 0;
+}
+
+static unsigned int aborted;
+static void uvc_video_cancel(void)
+{
+	assert(!stream);
+	aborted++;
 }
 
 #include "controls.inc"
@@ -58,8 +68,10 @@ static void start(unsigned int interval)
 static unsigned int notify(int count)
 {
 	unsigned int before = signals;
+	events = 0;
 	assert(display_vblank_cb_func(0, count, 0, NULL) == 0);
 	assert(signals - before <= 1);
+	assert(capture_due(events) == (signals != before));
 	return signals - before;
 }
 
@@ -163,6 +175,59 @@ static void test_committed_timing_only(void)
 	assert(notify(1) == 1);
 }
 
+static void test_committed_frame_only(void)
+{
+	start(166666);
+	unsigned int before = aborted;
+	struct uvc_streaming_control control = {.bFormatIndex = 1,
+		.bFrameIndex = 3, .dwFrameInterval = 166666};
+	SceUdcdEP0DeviceRequest request = {.wValue = UVC_VS_PROBE_CONTROL << 8,
+		.bRequest = UVC_SET_CUR};
+	memcpy(pending_recv.buffer, &control, sizeof(control));
+	uvc_handle_video_streaming_req_recv(&request);
+	assert(uvc_capture_frame == 1 && aborted == before);
+	request.wValue = UVC_VS_COMMIT_CONTROL << 8;
+	uvc_handle_video_streaming_req_recv(&request);
+	assert(uvc_capture_frame == 3 && aborted == before + 1);
+	uvc_handle_video_streaming_req_recv(&request);
+	assert(uvc_capture_frame == 3 && aborted == before + 2);
+	control.bFormatIndex = 2;
+	memcpy(pending_recv.buffer, &control, sizeof(control));
+	uvc_handle_video_streaming_req_recv(&request);
+	assert(!uvc_capture_frame);
+}
+
+static void test_control_wakeups(void)
+{
+	events = 0;
+	start(166666);
+	assert(events == 1 && !capture_due(events));
+	assert(notify(1) == 1);
+	assert(capture_due(events | 1)); /* simultaneous audio control */
+	assert(!capture_due(1)); /* control alone */
+	negotiate(UVC_VS_COMMIT_CONTROL, 333333);
+	assert(!capture_due(events)); /* previous mode still had a pending frame */
+	assert(notify(1) == 0);
+	assert(notify(1) == 1);
+}
+
+static void test_audio_start_order(void)
+{
+	start(166666);
+	uvc_audio_wanted = 1;
+	assert(!audio_control_due(1, 0)); /* wake between vblanks */
+	assert(audio_control_due(1, 1)); /* video already submitted */
+	assert(audio_control_due(0, 0)); /* stalled */
+	uvc_audio_attach_pending = 1;
+	assert(audio_control_due(1, 0));
+	uvc_audio_attach_pending = 0;
+	uvc_audio_wanted = 0;
+	assert(audio_control_due(1, 0));
+	stream = 0;
+	uvc_audio_wanted = 1;
+	assert(audio_control_due(1, 0)); /* audio only */
+}
+
 int main(void)
 {
 	test_rounded_supported_intervals();
@@ -171,6 +236,9 @@ int main(void)
 	test_invalid_counts_and_long_delays();
 	test_stop_and_restart();
 	test_committed_timing_only();
-	puts("pacing: 6 test groups passed");
+	test_control_wakeups();
+	test_committed_frame_only();
+	test_audio_start_order();
+	puts("pacing: 9 test groups passed");
 	return 0;
 }

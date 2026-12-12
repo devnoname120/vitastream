@@ -32,6 +32,11 @@ int uvc_video_prepare_unload(void);
 int uvc_video_prepare(unsigned int frame_size, struct uvc_video_buffer *buffer);
 int uvc_video_wait(void);
 int uvc_video_submit(int fid);
+#ifdef VITASTREAM_OBS_USB
+#include "obs_usb.h"
+void uvc_video_set_obs_endpoints(SceUdcdEndpoint *interrupt, SceUdcdEndpoint *bulk);
+int uvc_video_submit_obs(const struct vs_stamp *stamp);
+#endif
 void uvc_video_cancel(void);
 int uvc_video_release(void);
 int uvc_video_term(void);

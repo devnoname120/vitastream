@@ -99,8 +99,15 @@ coverage matrix and validation commands.
 
 ### Video
 
+The optional [VitaStream USB source for macOS OBS](obs/README.md) sends the
+native 960×544 NV12 image over two USB endpoints at the display cadence
+(about 59.94 Hz). It captures 48 kHz stereo USB audio in the same OBS
+source and requires the matching Vita build.
+
+The standard webcam offers these modes.
+
 * 960x544 @ 30 FPS and (less than) 60 FPS
-* 896x504 @ 30 FPS and (almost) 60 FPS
+* 896x504 @ 30 FPS and 60 FPS with sufficient USB bandwidth and two buffers
 * 864x488 @ 30 FPS and 60 FPS
 * 480x272 @ 30 FPS and 60 FPS
 * 1280x720 @ 30 FPS
@@ -139,14 +146,20 @@ framebuffer is allocated from the game's or shared PhyCont budgets.
 
 `lowmemory=on` uses only the first buffer and skips camera borrowing and its
 hooks. Unknown camera layouts or unavailable backing also retain one-buffer
-capture. The borrowing backend is currently guarded for the verified retail
-3.60 Camera/Sysmem layout. Any camera app or game can reclaim its memory;
+capture. The borrowing backend accepts the matching retail 3.60 and 3.65
+Camera/Sysmem pairs. Any camera app or game can reclaim its memory;
 capture falls back to one buffer and retries once per second after the driver
 becomes idle. See the [camera buffering notes](docs/video-camera-borrow.md) for
 ownership checks, recovery and hardware-test coverage.
 
-Use 960x544 on the tested retail setup. Its first buffer needs 1 MiB of physical
-kernel backing. A 1280x720 selection needs 2 MiB, which did not fit in the
+For one frame per display refresh via the webcam, select **896x504 at 60 FPS**, leave
+`lowmemory=off` and use a direct USB port. The Vita display runs at about
+59.94 Hz. On a retail 3.65 Vita, the current source build delivered 7,490
+consecutive numbered frames with USB audio active in a 125-second test.
+See the [capture test and limits](docs/video-camera-borrow.md#retail-365-capture-test).
+
+Native 960x544 needs 1 MiB of physical kernel backing for its first buffer.
+A 1280x720 selection needs 2 MiB, which did not fit in the
 measured kernel pool; borrowing the second buffer does not fix the first
 allocation. All advertised video modes and USB audio are retained.
 
@@ -177,7 +190,9 @@ Capture pacing uses integer arithmetic at the nominal 60 Hz vblank cadence.
 It tolerates either rounding of the supported frame intervals, retains the
 fractional remainder, and coalesces delayed notifications instead of queuing
 stale captures. Timing changes take effect on COMMIT, not while the host is
-still probing, and a new COMMIT resets the pacing phase.
+still probing, and a new COMMIT resets the pacing phase. Only a paced
+vblank requests a frame. Control events such as starting audio can wake
+the worker without triggering an extra capture between display refreshes.
 
 ### Host tests
 

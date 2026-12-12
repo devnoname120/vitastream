@@ -15,6 +15,7 @@ static uint32_t words[256];
 static void *backing;
 static pthread_mutex_t control = PTHREAD_MUTEX_INITIALIZER;
 static struct {
+	uint32_t camera_nid, sysmem_nid;
 	int bad_identity, bad_size, bad_signature, bad_pages, fail_hook;
 	int hooks, unlocked, get_info, paddr_calls;
 	int data_uid;
@@ -83,7 +84,7 @@ int taiGetModuleInfoForKernel(SceUID pid, const char *name, tai_module_info_t *o
 {
 	assert(pid == KERNEL_PID);
 	out->modid = 12;
-	out->module_nid = !strcmp(name, "SceCamera") ? 0xEC26CAF9 : 0x3380B323;
+	out->module_nid = !strcmp(name, "SceCamera") ? native.camera_nid : native.sysmem_nid;
 	if (native.bad_identity) out->module_nid = 0;
 	return 0;
 }
@@ -125,6 +126,8 @@ static void reset(void)
 	memcpy(text + 0x3C30, (unsigned char[]){0xf0,0xb5}, 2);
 	memcpy(text + 0x3C3A, (unsigned char[]){0x83,0xb0,0x05,0x46,0x23,0x68}, 6);
 	words[0] = 1; words[2] = MUTEX;
+	native.camera_nid = 0xEC26CAF9;
+	native.sysmem_nid = 0x3380B323;
 	native.data_uid = UID;
 	g_camera_data = 0; g_camera_mutex = -1; g_hooks = 0;
 	g_backing_uid = -1; g_backing_base = NULL; g_backing_physical = 0;
@@ -168,6 +171,14 @@ int main(void)
 	reset(); native.bad_identity = 1;
 	assert(video_camera_acquire(0xC0000, &buffer) < 0 && !native.hooks);
 	assert(video_camera_prepare_unload() == 0);
+	reset(); native.camera_nid = 0xEE2FC65D;
+	assert(video_camera_acquire(0xC0000, &buffer) < 0 && !native.hooks);
+	reset(); native.sysmem_nid = 0x4DC73B57;
+	assert(video_camera_acquire(0xC0000, &buffer) < 0 && !native.hooks);
+	reset(); native.camera_nid = 0xEE2FC65D; native.sysmem_nid = 0x4DC73B57;
+	assert(video_camera_acquire(0xC0000, &buffer) == 0);
+	assert(native.hooks == 3 && native.paddr_calls == 901);
+	video_camera_release();
 	reset(); text[0x3C30] = 0;
 	assert(video_camera_acquire(0xC0000, &buffer) < 0 && !native.hooks);
 	for (int fail = 1; fail <= 3; fail++) {

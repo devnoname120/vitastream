@@ -9,6 +9,7 @@
 #define SCE_KERNEL_START_NO_RESIDENT 1
 #define SCE_KERNEL_START_FAILED 2
 #define LOG(...) (void)0
+#define VIDEO_ENDPOINT_INDEX 1
 #define UVC_DRIVER_NAME "vitastream"
 enum {PROFILE, HOOK, THREAD, EVENT, VIDEO, AUDIO, REGISTER, START};
 static int fail_at, validated, hook, thread, event, video, audio, registered;

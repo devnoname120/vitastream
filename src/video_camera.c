@@ -1,4 +1,4 @@
-/* Firmware-guarded 3.60 camera DRAM borrowing backend. */
+/* Firmware-guarded camera DRAM borrowing backend. */
 #include <psp2kern/kernel/sysmem.h>
 #include <psp2kern/kernel/threadmgr.h>
 #include <taihen.h>
@@ -99,7 +99,7 @@ static int initialize(void)
 	module.size = sizeof(module);
 	uintptr_t text, text_end, data, data_end, info;
 	if (taiGetModuleInfoForKernel(KERNEL_PID, "SceCamera", &module) < 0 ||
-	    module.module_nid != 0xEC26CAF9u ||
+	    (module.module_nid != 0xEC26CAF9u && module.module_nid != 0xEE2FC65Du) ||
 	    module_get_offset(KERNEL_PID, module.modid, 0, 0, &text) < 0 ||
 	    module_get_offset(KERNEL_PID, module.modid, 0, 0x66CC, &text_end) < 0 ||
 	    module_get_offset(KERNEL_PID, module.modid, 1, 0, &data) < 0 ||
@@ -117,11 +117,14 @@ static int initialize(void)
 	    module_get_export_func(KERNEL_PID, "SceSysmem", 0x6F25E18A,
 		0xA73CFFEF, &info) < 0)
 		goto profile_unavailable;
-	/* This private ABI is also pinned, independently of SceCamera. */
+	/* Retail 3.60 and 3.65 have identical Camera code and data layouts.
+	 * Require the matching Sysmem build for the level-7 memblock query. */
 	tai_module_info_t sysmem = {0};
 	sysmem.size = sizeof(sysmem);
+	uint32_t expected_sysmem = module.module_nid == 0xEC26CAF9u ?
+		0x3380B323u : 0x4DC73B57u;
 	if (taiGetModuleInfoForKernel(KERNEL_PID, "SceSysmem", &sysmem) < 0 ||
-	    sysmem.module_nid != 0x3380B323u)
+	    sysmem.module_nid != expected_sysmem)
 		goto profile_unavailable;
 	g_memblock_info = (void *)info;
 	g_camera_data = data;

@@ -7,7 +7,7 @@
 
 static SceUdcdEndpoint webcam, interrupt, bulk;
 static SceUdcdDeviceRequest *queued[2];
-static unsigned events, frames, fail_interrupt;
+static unsigned events, frames, fail_interrupt, resolution;
 static void *backing;
 static unsigned char expected[VS_IMAGE_BYTES];
 static struct pair pairs[DEPTH];
@@ -33,7 +33,7 @@ SceUID ksceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type,
 	SceSize size, SceKernelAllocMemBlockKernelOpt *opt)
 {
 	(void)name; (void)type; (void)opt;
-	assert(!backing && size == 786432);
+	assert(!backing && size == ((vs_image_bytes(resolution) + 16u + 4095u) & ~4095u));
 	backing = calloc(1, size);
 	assert(backing);
 	return 9;
@@ -51,7 +51,9 @@ int ksceUdcdReqSend(SceUdcdDeviceRequest *req)
 {
 	int lane = req->endpoint == &interrupt;
 	assert(lane || req->endpoint == &bulk);
-	assert(req->size == (int)(lane ? VS_INTERRUPT_BYTES : VS_BULK_BYTES));
+	unsigned prefix = vs_interrupt_bytes(resolution);
+	unsigned total = vs_image_bytes(resolution) + 2 * sizeof(stamp);
+	assert(req->size == (int)(lane ? prefix : total - prefix));
 	assert(!queued[lane]);
 	if (lane && fail_interrupt)
 		return -42;
@@ -75,20 +77,27 @@ static void received(void *ctx, const struct vs_stamp *tag, const uint8_t *pixel
 {
 	(void)ctx;
 	assert(!memcmp(&stamp, tag, sizeof(stamp)));
-	assert(!memcmp(expected, pixels, sizeof(expected)));
+	assert(!memcmp(expected, pixels, vs_image_bytes(resolution)));
 	frames++;
 }
 static void prepare(void)
 {
 	struct uvc_video_buffer b;
-	assert(uvc_video_prepare(VS_IMAGE_BYTES, &b) == 0);
-	for (unsigned i = 0; i < VS_IMAGE_BYTES; i++)
+	unsigned bytes = vs_image_bytes(resolution);
+	assert(uvc_video_prepare(bytes, &b) == 0);
+	for (unsigned i = 0; i < bytes; i++)
 		expected[i] = (i * 37 + (i >> 13) + stamp.sequence) & 255;
-	memcpy(b.frame->data, expected, VS_IMAGE_BYTES);
+	memcpy(b.frame->data, expected, bytes);
 }
 
 static void test_panel_cadence(void)
 {
+	assert(vs_frame_duration(VS_TIMING_60, 2, true) == 33333333);
+	assert(vs_frame_duration(0, 2, true) == 33366666);
+	assert(vs_frame_duration(VS_TIMING_60, 4, true) == 66666666);
+	assert(vs_wire_mode(VS_720) == (VS_NATIVE | VS_HALF));
+	assert(vs_wire_mode(VS_720 | VS_OVERDRIVE) == (VS_NATIVE | VS_HALF | VS_OVERDRIVE));
+	assert(!vs_wire_mode_valid(VS_720) && !vs_wire_mode_valid(0x400));
 	assert(vs_video_period(65535) == 16683333);
 	assert(vs_video_period(VS_TIMING_60) == 16666666);
 	for (unsigned i = 0; i < sizeof(vs_panels) / sizeof(*vs_panels); i++) {
@@ -132,6 +141,20 @@ int main(void)
 	struct vs_receiver sink = {.frame = received};
 	assert(uvc_video_init(&webcam) == 0);
 	uvc_video_set_obs_endpoints(&interrupt, &bulk);
+	for (resolution = VS_896; resolution < VS_720; resolution++) {
+		sink.mode = resolution | VS_HALF;
+		prepare();
+		assert(uvc_video_submit_obs(&stamp) == 0);
+		assert(join_part(pairs, &sink, queued[0]->data, SUFFIX, queued[0]->size));
+		assert(join_part(pairs, &sink, queued[1]->data, PREFIX, queued[1]->size));
+		finish(0, 0);
+		finish(1, 0);
+		assert(uvc_video_wait() == 0);
+		stamp.sequence++;
+	}
+	assert(frames == VS_720 - 1);
+	frames = 0;
+	resolution = sink.mode = VS_NATIVE;
 	for (int first = 0; first < 2; first++, stamp.sequence++, stamp.vblank++) {
 		prepare();
 		assert(uvc_video_submit_obs(&stamp) == 0);

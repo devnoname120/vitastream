@@ -1,8 +1,7 @@
 # VitaStream USB for OBS on macOS
 
-This OBS source captures the Vita's 960×544 display at its stock 59.94 Hz
-or an optional 60.000 Hz.
-The Vita sends the same uncompressed NV12 bytes it produces for the webcam.
+This OBS source captures uncompressed NV12 video and 48 kHz stereo
+audio from the Vita. New sources default to native 960×544 at 59.94 FPS.
 All USB reads and frame assembly run inside OBS. No companion application
 or virtual camera is required.
 
@@ -10,9 +9,9 @@ or virtual camera is required.
 
 1. Install the matching Vita build below. Use `lowmemory=off` and connect the
    Vita directly to a high-speed USB port. A shared hub can limit throughput.
-2. Restart OBS after installing the Mac plugin. In **Settings → Video** select
-   **59.94** or use fractional FPS with numerator **60000** and denominator
-   **1001**. Use a 960×544 canvas and output for a 1:1 image.
+2. Restart OBS after installing the Mac plugin. Choose **Settings → Video**
+   to set your canvas, output size and output FPS. Use 960×544 for a 1:1
+   image at native resolution.
 3. In **Sources → +** choose **VitaStream USB**. The source starts when
    visible. Reuse that source in other scenes. Close applications using the
    Vita webcam before switching to the OBS source. The two video modes
@@ -33,31 +32,45 @@ The source reports full-range BT.601 NV12. OBS applies its own color
 conversion, scaling and recording settings downstream. A lossy recording
 preset can still introduce encoding artifacts.
 
-## 60 FPS on a 60 Hz or 120 Hz monitor
+## Capture modes
 
-The source defaults to the Vita's stock timing. To use the experimental
-60 FPS mode, install both plugins from this version and make two changes
-before recording.
+Open **VitaStream USB → Properties** and choose **Resolution** and
+**Frame rate**. The choices apply to this source. To avoid frame rate
+conversion, match the profile under **Settings → Video**. OBS keeps
+its existing canvas and scene transform when the source size changes.
+Use **Transform → Fit to Screen** to fit the new picture if needed.
 
-1. In **Settings → Video**, choose **60 FPS**. This sets the OBS output
-   rate for the whole profile.
-2. In **VitaStream USB → Properties**, check **60.000 Hz Vita display
-   while capturing (experimental)**. Changing this setting restarts
-   the video and audio session.
+| Resolution | Available frame rates |
+| --- | --- |
+| 1280×720 (upscaled) | 30, 29.97 |
+| 960×544 (native) | 60, 59.94, 30, 29.97 |
+| 896×504 | 60, 59.94, 30, 29.97 |
+| 864×488 | 60, 59.94, 30, 29.97 |
+| 480×272 | 60, 59.94, 30, 29.97 |
 
-The checkbox controls the physical refresh cadence while the source is
-visible. The plugin requests the mode each time it opens the device.
-VitaStream uses the cadence confirmed by the Vita in each frame. Older
-plugins and unrecognized display configurations fall back to stock timing.
-The OBS log reports whether the console confirmed 60 Hz.
+Switching to 720p changes 60 to 30 and 59.94 to 29.97. The Vita sends
+native 960×544 and the Mac upscales it with the OBS bicubic scaler.
+The three smaller sizes use the Vita's hardware scaler before USB transfer.
+Changing either option briefly restarts the video stream. The USB audio
+input stays open across live changes.
 
-To return to 59.94, clear the checkbox and set OBS to **59.94 FPS**.
-Hiding the source, closing capture or disconnecting USB restores stock
-timing. If the panel flickers or shifts, clear the checkbox. Avoid running
-other panel refresh overrides at the same time.
+| Frame rate | Vita panel | Capture cadence | OBS fractional FPS |
+| --- | --- | --- | --- |
+| 60 FPS (overdrive) | 60 Hz | Every refresh | 60/1 |
+| 59.94 FPS (vita default) | Stock | Every refresh | 60000/1001 |
+| 30 FPS | 60 Hz | Every second refresh | 30/1 |
+| 29.97 FPS | Stock | Every second refresh | 30000/1001 |
+
+The 60 and 30 FPS settings request experimental 60 Hz panel timing.
+Saved scenes using the old overdrive checkbox retain their selected rate.
+The console confirms its actual timing in each frame. If overdrive is
+unavailable, 60 and 30 run at 59.94 and 29.97 respectively. Select a
+fractional rate to restore stock timing if the panel flickers or shifts.
+Hiding the source, closing capture or disconnecting USB also restores
+stock timing. Avoid other panel refresh overrides during overdrive.
 
 The regular webcam keeps its existing modes. Games that limit their own
-rendering speed can still show the same image over several refreshes.
+rendering speed can show the same image over several refreshes.
 
 ## Build and install
 
@@ -123,16 +136,19 @@ changes and independent hardware clocks can still affect pacing.
 
 ## Transport and timing
 
-Interface 4 is idle at alternate setting 0. At setting 1 the Vita splits
-a single frame into a 118,272-byte interrupt transfer (132 packets) and
-a 665,120-byte bulk transfer. Protocol 2 sends the start of the image on
-interrupt and the rest on bulk. The receiver also accepts protocol 1,
-which sent the final 116,480 bytes on interrupt. The interface protocol
-selects the layout. Matching 16-byte stamps surround the original 783,360
-image bytes, leaving the pixels contiguous in Vita memory. The worker waits
-for both DMA completions before allowing the buffer to be reused. The receiver checks the negotiated USB
-layout, exact sizes, sequence, display count and sampling time before
-passing a complete image to OBS.
+Protocol 3 selects a resolution, capture divisor and display timing
+while interface 4 is idle. Alternate setting 1 starts both transfers
+with the selected lengths. Each image has a 16-byte prefix on interrupt
+and a matching 16-byte suffix on bulk. At 960×544 the two transfers
+carry 118,272 and 665,120 bytes respectively, including the stamps.
+The Vita waits for both DMA completions before reusing a buffer.
+The receiver checks lengths and matching stamps before assembling
+the image.
+
+Update both plugins together. The new Mac plugin can also receive
+the native-only protocol 1 and 2 streams. With those versions the
+Mac performs scaling and half-rate selection after transfer, so smaller
+settings do not reduce USB traffic.
 
 CoreAudio supplies the first sample time of each input buffer. The plugin
 compensates for 50 ms of audio delay measured with the Vita monitor, PCM

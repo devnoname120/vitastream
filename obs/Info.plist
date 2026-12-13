@@ -6,7 +6,7 @@
 	<key>CFBundleIdentifier</key><string>com.vitastream.obs.usb</string>
 	<key>CFBundleName</key><string>VitaStream</string>
 	<key>CFBundlePackageType</key><string>BNDL</string>
-	<key>CFBundleShortVersionString</key><string>0.3.0</string>
-	<key>CFBundleVersion</key><string>3</string>
+	<key>CFBundleShortVersionString</key><string>0.4.0</string>
+	<key>CFBundleVersion</key><string>4</string>
 </dict>
 </plist>

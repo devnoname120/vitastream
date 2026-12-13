@@ -111,6 +111,7 @@ static atomic_int stream;
 enum { STREAM_OBS = 2 };
 static atomic_int obs_draining;
 static atomic_int obs_timing_requested;
+static atomic_uint obs_next_mode;
 #endif
 static atomic_uint uvc_capture_frame;
 static atomic_uint uvc_capture_interval = 166666;
@@ -312,6 +313,9 @@ static void uvc_handle_video_streaming_req(const SceUdcdEP0DeviceRequest *req)
 static void uvc_handle_video_abort(void)
 {
 	LOG("uvc_handle_video_abort\n");
+#ifdef VITASTREAM_OBS_USB
+	obs_next_mode = 0;
+#endif
 
 	if (atomic_exchange(&stream, 0)) {
 		ksceUdcdClearFIFO(&endpoints[VIDEO_ENDPOINT_INDEX]);
@@ -379,6 +383,14 @@ static int uvc_udcd_process_request(int recipient, int arg, SceUdcdEP0DeviceRequ
 			break;
 #ifdef VITASTREAM_OBS_USB
 		case VS_INTERFACE:
+			if (req->bmRequestType == 0x21 && req->bRequest == VS_SET_MODE &&
+			    req->wIndex == VS_INTERFACE && !req->wLength) {
+				if (!vs_wire_mode_valid(req->wValue) || stream == STREAM_OBS ||
+				    uvc_usb_yielded)
+					return -1;
+				obs_next_mode = req->wValue;
+				break;
+			}
 			/* Leave the in-flight pair readable before the host closes
 			 * the interface. SceUdcd cannot always abort busy DMA. */
 			if (req->bmRequestType == 0x21 && req->bRequest == VS_DRAIN &&
@@ -444,15 +456,17 @@ static int uvc_udcd_change_setting(int interfaceNumber, int alternateSetting, in
 			ksceKernelSetEventFlag(uvc_event_flag_id, 1);
 	}
 	if (interfaceNumber == VS_INTERFACE && !uvc_usb_yielded) {
+		unsigned mode = atomic_exchange(&obs_next_mode, 0);
 		/* SceUdcd cancels the old alternate's requests before changeSetting.
 		 * Publish the new mode only after invalidating any old capture. */
 		if (alternateSetting == 1) {
 			if (atomic_exchange(&stream, 0))
 				uvc_video_cancel();
-			obs_timing_requested = 0;
+			obs_timing_requested = !!(mode & VS_OVERDRIVE);
 			obs_draining = 0;
-			uvc_capture_frame = 1;
-			uvc_capture_interval = FPS_TO_INTERVAL(60);
+			uvc_capture_frame = 1 + (mode & VS_SIZE_MASK);
+			/* The existing pacing accumulator works in vblanks. */
+			uvc_capture_interval = (mode & VS_HALF) ? FPS_TO_INTERVAL(30) : FPS_TO_INTERVAL(60);
 			atomic_fetch_add(&uvc_pacing_epoch, 1);
 			stream = STREAM_OBS;
 		} else if (stream == STREAM_OBS) {

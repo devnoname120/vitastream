@@ -1,4 +1,5 @@
 #include <obs-module.h>
+#include <media-io/video-scaler.h>
 #include <util/platform.h>
 #include <libusb.h>
 #include <pthread.h>
@@ -14,11 +15,14 @@ struct capture {
 	uint64_t retry_audio;
 	pthread_t worker;
 	atomic_bool shutdown;
-	atomic_bool visible, request_60;
-	bool session_60;
+	atomic_bool visible;
+	atomic_uint requested;
+	unsigned session, wire, pending_scans;
+	video_scaler_t *scaler;
+	uint8_t *scaled;
 	struct obs_source_frame frame;
 	struct vs_stamp last;
-	uint64_t epoch, origin, elapsed;
+	uint64_t epoch, origin, elapsed, audio_origin;
 	unsigned frames, gaps, repeats, lost;
 	uint8_t first[VS_IMAGE_BYTES];
 };
@@ -27,13 +31,50 @@ static bool running(void *context)
 {
 	struct capture *c = context;
 	return !atomic_load(&c->shutdown) && atomic_load(&c->visible) &&
-		c->session_60 == atomic_load(&c->request_60);
+		c->session == atomic_load(&c->requested);
+}
+
+static struct video_scale_info format(unsigned size)
+{
+	return (struct video_scale_info){
+		.format = VIDEO_FORMAT_NV12, .range = VIDEO_RANGE_FULL,
+		.colorspace = VIDEO_CS_601, .width = vs_sizes[size].width,
+		.height = vs_sizes[size].height
+	};
+}
+
+static bool configure(void *context, unsigned wire_mode)
+{
+	struct capture *c = context;
+	c->wire = wire_mode;
+	unsigned input = wire_mode & VS_SIZE_MASK;
+	unsigned output = c->session & VS_SIZE_MASK;
+	struct video_scale_info src = format(input), dst = format(output);
+	c->frame.width = dst.width;
+	c->frame.height = dst.height;
+	c->frame.linesize[0] = c->frame.linesize[1] = dst.width;
+	if (input == output)
+		return true;
+
+	/* Upscale 720p on the Mac. Older consoles also need host downscaling. */
+	if (video_scaler_create(&c->scaler, &dst, &src, VIDEO_SCALE_BICUBIC) != VIDEO_SCALER_SUCCESS)
+		return false;
+	c->scaled = bmalloc(vs_image_bytes(output));
+	return true;
 }
 
 static void output(struct capture *c, const uint8_t *pixels, uint64_t timestamp)
 {
-	c->frame.data[0] = (uint8_t *)pixels;
-	c->frame.data[1] = (uint8_t *)pixels + VS_Y_BYTES;
+	uint8_t *buffer = c->scaler ? c->scaled : (uint8_t *)pixels;
+	c->frame.data[0] = buffer;
+	c->frame.data[1] = buffer + c->frame.width * c->frame.height;
+	if (c->scaler) {
+		const struct vs_size *src = &vs_sizes[c->wire & VS_SIZE_MASK];
+		const uint8_t *in[MAX_AV_PLANES] = {pixels, pixels + src->width * src->height};
+		uint32_t pitch[MAX_AV_PLANES] = {src->width, src->width};
+		if (!video_scaler_scale(c->scaler, c->frame.data, c->frame.linesize, in, pitch))
+			return;
+	}
 	c->frame.timestamp = timestamp - c->epoch;
 	obs_source_output_video(c->source, &c->frame);
 }
@@ -43,7 +84,7 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 	struct capture *c = context;
 	uint64_t now = os_gettime_ns();
 	bool at_60 = (stamp->vblank & VS_TIMING_60) != 0;
-	if (c->session_60 && (!c->frames || ((stamp->vblank ^ c->last.vblank) & VS_TIMING_60))) {
+	if ((c->session & VS_OVERDRIVE) && (!c->frames || ((stamp->vblank ^ c->last.vblank) & VS_TIMING_60))) {
 		if (at_60)
 			blog(LOG_INFO, "[VitaStream] Vita confirmed 60 Hz panel mode");
 		else
@@ -59,18 +100,32 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 			c->last = *stamp;
 			return;
 		}
-		if (step > 1)
-			c->gaps += step - 1;
+		unsigned expected = (c->wire & VS_HALF) ? 2 : 1;
+		if (step > expected)
+			c->gaps += step - expected;
 	}
 	c->last = *stamp;
 	if (!c->frames || step > 60) {
-		/* Prime libobs with two complete frames. Once primed, the async
-		 * source's timestamp queue absorbs jitter without a second timer. */
-		c->origin = now;
+		/* Prime libobs with two frames. Audio calibration uses native
+		 * transfer time, so compensate for the shorter interrupt transfer
+		 * at smaller sizes (one packet per 125 us microframe). */
+		unsigned packets = vs_sizes[c->wire & VS_SIZE_MASK].packets;
+		c->origin = now + (vs_sizes[VS_NATIVE].packets - packets) * 125000ULL;
 		c->elapsed = 0;
-		memcpy(c->first, pixels, VS_IMAGE_BYTES);
+		c->pending_scans = 0;
+		memcpy(c->first, pixels, vs_image_bytes(c->wire & VS_SIZE_MASK));
 		c->frames++;
 		return;
+	}
+	c->frames++;
+	/* Older USB protocols deliver every scan. Select by display parity,
+	 * so a missing transfer cannot flip the half-rate sampling phase. */
+	if ((c->session & VS_HALF) && !(c->wire & VS_HALF)) {
+		c->pending_scans += step;
+		if (c->pending_scans & 1)
+			return;
+		step = c->pending_scans;
+		c->pending_scans = 0;
 	}
 	if (!c->elapsed) {
 		/* libobs tests the next timestamp with a strict ">" comparison.
@@ -80,18 +135,24 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 	}
 	/* Match libobs's integer period. Keep a continuous timeline even if
 	 * the console falls back to stock timing during a session. */
-	c->elapsed += step * vs_video_period(stamp->vblank);
+	c->elapsed += vs_frame_duration(stamp->vblank, step, c->session & VS_HALF);
 	output(c, pixels, c->origin + c->elapsed);
-	c->frames++;
 }
 
 static void service_audio(void *context)
 {
 	struct capture *c = context;
 	if (c->audio) {
-		if (c->elapsed)
-			vs_audio_pump(c->audio, c->source, c->epoch, c->origin);
+		/* At half rate allow a render tick for the first picture to
+		 * establish libobs's clock before delivering the first samples. */
+		if (!c->audio_origin && c->elapsed && (!(c->session & VS_HALF) || c->frames >= 3))
+			c->audio_origin = c->origin;
+		/* Trim preroll only once per audio session. A change in video
+		 * format must not discard PCM recorded during renegotiation. */
+		if (c->audio_origin)
+			vs_audio_pump(c->audio, c->source, c->epoch, c->audio_origin);
 	} else if (os_gettime_ns() >= c->retry_audio) {
+		c->audio_origin = 0;
 		c->audio = vs_audio_start();
 		if (c->audio) {
 			if (!c->retry_audio)
@@ -108,14 +169,17 @@ static void *worker(void *context)
 {
 	struct capture *c = context;
 	struct vs_receiver receiver = {
-		.context = c, .running = running, .frame = receive_frame, .service = service_audio
+		.context = c, .running = running, .frame = receive_frame, .service = service_audio,
+		.configure = configure
 	};
 	pthread_setname_np("VitaStream USB");
 	int previous = 0;
 	while (!atomic_load(&c->shutdown)) {
-		c->session_60 = atomic_load(&c->request_60);
-		receiver.request_60 = c->session_60;
+		c->session = atomic_load(&c->requested);
+		receiver.mode = vs_wire_mode(c->session);
 		if (!running(c)) {
+			vs_audio_stop(c->audio);
+			c->audio = NULL;
 			os_sleep_ms(30);
 			continue;
 		}
@@ -123,8 +187,16 @@ static void *worker(void *context)
 		c->elapsed = 0;
 		c->retry_audio = 0;
 		int rc = vs_receive(&receiver);
-		vs_audio_stop(c->audio);
-		c->audio = NULL;
+		/* A mode change restarts only the video pipes. Keep the same HAL
+		 * device open while the source remains visible. */
+		if (rc || !atomic_load(&c->visible)) {
+			vs_audio_stop(c->audio);
+			c->audio = NULL;
+		}
+		video_scaler_destroy(c->scaler);
+		c->scaler = NULL;
+		bfree(c->scaled);
+		c->scaled = NULL;
 		if (c->frames) {
 			blog(LOG_INFO, "[VitaStream] %u frames, %u missing vblanks, %u duplicate vblanks, %u sequence gaps",
 			     c->frames, c->gaps, c->repeats, c->lost);
@@ -137,7 +209,92 @@ static void *worker(void *context)
 		for (int i = 0; rc && i < 20 && running(c); i++)
 			os_sleep_ms(50);
 	}
+	vs_audio_stop(c->audio);
 	return NULL;
+}
+
+/* Store rates in hundredths of a frame per second. The fractional
+ * options use 60000/1001 and 30000/1001 for the actual timestamps. */
+static const struct {
+	const char *label;
+	int value;
+	unsigned flags;
+} rates[] = {
+	{"60 FPS (overdrive)", 6000, VS_OVERDRIVE},
+	{"59.94 FPS (vita default)", 5994, 0},
+	{"30 FPS", 3000, VS_OVERDRIVE | VS_HALF},
+	{"29.97 FPS", 2997, VS_HALF}
+};
+
+static void defaults(obs_data_t *settings)
+{
+	obs_data_set_default_int(settings, "resolution", VS_NATIVE);
+	obs_data_set_default_int(settings, "fps", 5994);
+}
+
+static unsigned read_settings(obs_data_t *settings)
+{
+	if (obs_data_has_user_value(settings, "panel_60")) {
+		if (!obs_data_has_user_value(settings, "fps"))
+			obs_data_set_int(settings, "fps", obs_data_get_bool(settings, "panel_60") ? 6000 : 5994);
+		obs_data_unset_user_value(settings, "panel_60");
+	}
+	long long resolution = obs_data_get_int(settings, "resolution");
+	if (resolution < 0 || resolution >= VS_SIZE_COUNT) {
+		resolution = VS_NATIVE;
+		obs_data_set_int(settings, "resolution", resolution);
+	}
+	long long fps = obs_data_get_int(settings, "fps");
+	if (resolution == VS_720 && (fps == 6000 || fps == 5994)) {
+		fps /= 2;
+		obs_data_set_int(settings, "fps", fps);
+	}
+	for (size_t i = 0; i < sizeof(rates) / sizeof(*rates); i++)
+		if (rates[i].value == fps)
+			return (unsigned)resolution | rates[i].flags;
+
+	obs_data_set_int(settings, "fps", resolution == VS_720 ? 2997 : 5994);
+	return (unsigned)resolution | (resolution == VS_720 ? VS_HALF : 0);
+}
+
+static void populate_rates(obs_property_t *fps, bool hd)
+{
+	obs_property_list_clear(fps);
+	for (size_t i = 0; i < sizeof(rates) / sizeof(*rates); i++)
+		if (!hd || (rates[i].flags & VS_HALF))
+			obs_property_list_add_int(fps, rates[i].label, rates[i].value);
+}
+
+static bool resolution_changed(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	(void)property;
+	bool hd = (read_settings(settings) & VS_SIZE_MASK) == VS_720;
+	obs_property_t *fps = obs_properties_get(props, "fps");
+	if (obs_property_list_item_count(fps) == (hd ? 2u : 4u))
+		return false;
+	populate_rates(fps, hd);
+	return true;
+}
+
+static obs_properties_t *properties(void *context)
+{
+	(void)context;
+	obs_properties_t *props = obs_properties_create();
+	obs_property_t *size = obs_properties_add_list(props, "resolution", "Resolution",
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(size, "1280×720 (upscaled)", VS_720);
+	obs_property_list_add_int(size, "960×544 (native)", VS_NATIVE);
+	obs_property_list_add_int(size, "896×504", VS_896);
+	obs_property_list_add_int(size, "864×488", VS_864);
+	obs_property_list_add_int(size, "480×272", VS_480);
+	obs_property_set_modified_callback(size, resolution_changed);
+	obs_property_t *fps = obs_properties_add_list(props, "fps", "Frame rate",
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	populate_rates(fps, false);
+	obs_property_set_long_description(fps,
+		"60 and 30 FPS use 60 Hz panel overdrive. 59.94 and 29.97 FPS use stock timing. "
+		"Match the output rate in OBS Settings → Video. Changing modes restarts capture.");
+	return props;
 }
 
 static void *create(obs_data_t *settings, obs_source_t *source)
@@ -150,10 +307,7 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 	c->epoch = os_gettime_ns();
 	atomic_init(&c->shutdown, false);
 	atomic_init(&c->visible, false);
-	atomic_init(&c->request_60, obs_data_get_bool(settings, "panel_60"));
-	c->frame.width = VS_WIDTH;
-	c->frame.height = VS_HEIGHT;
-	c->frame.linesize[0] = c->frame.linesize[1] = VS_WIDTH;
+	atomic_init(&c->requested, read_settings(settings));
 	c->frame.format = VIDEO_FORMAT_NV12;
 	/* Match the full-range JPEG coefficients used in frame_convert_to_nv12. */
 	c->frame.full_range = true;
@@ -203,22 +357,10 @@ static void save(void *context, obs_data_t *settings)
 	obs_data_set_int(settings, "audio_version", 1);
 }
 
-static obs_properties_t *properties(void *context)
-{
-	(void)context;
-	obs_properties_t *props = obs_properties_create();
-	obs_property_t *mode = obs_properties_add_bool(props, "panel_60",
-		"60.000 Hz Vita display while capturing (experimental)");
-	obs_property_set_long_description(mode,
-		"Use 60 FPS in OBS Settings → Video for this mode. Leave unchecked for 59.94 FPS. "
-		"Requires a matching VitaStream kernel plugin. Switching restarts capture.");
-	return props;
-}
-
 static void update(void *context, obs_data_t *settings)
 {
 	struct capture *c = context;
-	atomic_store(&c->request_60, obs_data_get_bool(settings, "panel_60"));
+	atomic_store(&c->requested, read_settings(settings));
 }
 
 static const char *name(void *unused)
@@ -233,6 +375,7 @@ static struct obs_source_info input = {
 	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE,
 	.get_name = name,
 	.create = create,
+	.get_defaults = defaults,
 	.get_properties = properties,
 	.update = update,
 	.destroy = destroy,
@@ -250,7 +393,7 @@ const char *obs_module_name(void)
 
 const char *obs_module_description(void)
 {
-	return "Native 960×544 NV12 and 48 kHz stereo capture from a PS Vita over USB.";
+	return "Selectable NV12 video modes and 48 kHz stereo capture from a PS Vita over USB.";
 }
 
 bool obs_module_load(void)

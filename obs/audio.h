@@ -2,7 +2,7 @@
 
 #include <obs.h>
 
-/* Called by the USB worker only while it owns the Vita's video interface. */
+/* Owned by the USB worker across video-only mode changes. */
 struct vs_audio;
 struct vs_audio *vs_audio_start(void);
 void vs_audio_prime(struct vs_audio *audio, bool (*running)(void *), void *context);

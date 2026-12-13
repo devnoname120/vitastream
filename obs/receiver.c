@@ -57,7 +57,7 @@ static bool match(libusb_device *d, struct pipes *pipes)
 			const struct libusb_interface_descriptor *alt = &iface->altsetting[j];
 			if (alt->bInterfaceNumber != VS_INTERFACE || alt->bAlternateSetting != 1 ||
 			    alt->bInterfaceClass != 0xff || alt->bInterfaceSubClass != VS_SUBCLASS ||
-			    (alt->bInterfaceProtocol != 1 && alt->bInterfaceProtocol != VS_PROTOCOL) ||
+			    (alt->bInterfaceProtocol < 1 || alt->bInterfaceProtocol > VS_PROTOCOL) ||
 			    alt->bNumEndpoints != 2)
 				continue;
 			*pipes = (struct pipes){.protocol = alt->bInterfaceProtocol};
@@ -80,14 +80,24 @@ static bool match(libusb_device *d, struct pipes *pipes)
 static int stream(libusb_context *usb, libusb_device_handle *dev, const struct pipes *pipes,
 		  const struct vs_receiver *receiver)
 {
+	struct vs_receiver wire = *receiver;
+	if (!vs_wire_mode_valid(wire.mode))
+		return LIBUSB_ERROR_INVALID_PARAM;
+	/* Versions 1 and 2 always deliver native video every refresh. */
+	if (pipes->protocol < 3)
+		wire.mode &= VS_OVERDRIVE;
+	if (receiver->configure && !receiver->configure(receiver->context, wire.mode))
+		return LIBUSB_ERROR_NOT_SUPPORTED;
+
 	struct session *s = calloc(1, sizeof(*s));
 	if (!s)
 		return LIBUSB_ERROR_NO_MEM;
-	s->receiver = receiver;
+	s->receiver = &wire;
 	/* Protocol 1 sent the trailing 130 packets over interrupt. */
-	s->interrupt_first = pipes->protocol == VS_PROTOCOL;
-	size_t interrupt_size = s->interrupt_first ? VS_INTERRUPT_BYTES : 130u * VS_PACKET;
-	size_t bulk_size = VS_IMAGE_BYTES + 2 * sizeof(struct vs_stamp) - interrupt_size;
+	s->interrupt_first = pipes->protocol >= 2;
+	unsigned size = wire.mode & VS_SIZE_MASK;
+	size_t interrupt_size = s->interrupt_first ? vs_interrupt_bytes(size) : 130u * VS_PACKET;
+	size_t bulk_size = vs_image_bytes(size) + 2 * sizeof(struct vs_stamp) - interrupt_size;
 	int rc = LIBUSB_ERROR_NO_MEM;
 	for (int i = 0; i < 2 * DEPTH; i++) {
 		struct libusb_transfer *t = s->reads[i] = libusb_alloc_transfer(0);
@@ -111,12 +121,18 @@ static int stream(libusb_context *usb, libusb_device_handle *dev, const struct p
 		rc = 0;
 		goto done;
 	}
+	/* Negotiate lengths while idle so the first frame uses the new mode. */
+	if (pipes->protocol >= 3) {
+		rc = libusb_control_transfer(dev, 0x21, VS_SET_MODE, wire.mode, VS_INTERFACE, NULL, 0, 500);
+		if (rc < 0)
+			goto done;
+	}
 	rc = libusb_set_interface_alt_setting(dev, VS_INTERFACE, 1);
 	if (rc)
 		goto done;
 	/* Old firmware can ignore this request. Only a device stamp confirms
 	 * that the panel timing actually changed. */
-	if (receiver->request_60)
+	if (pipes->protocol < 3 && (wire.mode & VS_OVERDRIVE))
 		libusb_control_transfer(dev, 0x21, VS_REQUEST_60, 60, VS_INTERFACE, NULL, 0, 250);
 	for (int i = 0; i < 2 * DEPTH && !s->error; i++)
 		s->error = submit(s, s->reads[i]);

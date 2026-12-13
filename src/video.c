@@ -342,20 +342,24 @@ static int submit_frame(int fid, const struct vs_stamp *stamp)
 	if (stamp) {
 		_Static_assert(offsetof(struct uvc_frame, data) == sizeof(*stamp),
 			"OBS prefix must end at the IFTU output");
-		_Static_assert((VS_IMAGE_BYTES + 16 + 4095u) / 4096u * 4096u >=
-			VS_BULK_BYTES + VS_INTERRUPT_BYTES, "suffix must fit allocation");
-		if (allocated_size != VS_IMAGE_BYTES || !obs_bulk || !obs_interrupt)
+		unsigned size = VS_NATIVE;
+		while (size < VS_720 && vs_image_bytes(size) != allocated_size)
+			size++;
+		unsigned total = allocated_size + 2 * sizeof(*stamp);
+		unsigned capacity = (allocated_size + offsetof(struct uvc_frame, data) + 4095u) & ~4095u;
+		if (size == VS_720 || total > capacity || !obs_bulk || !obs_interrupt)
 			return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+		unsigned prefix = vs_interrupt_bytes(size);
 		memcpy(frame, stamp, sizeof(*stamp));
 		memcpy(frame->data + allocated_size, stamp, sizeof(*stamp));
 		request.endpoint = obs_bulk;
-		request.data = (unsigned char *)frame + VS_INTERRUPT_BYTES;
-		request.size = VS_BULK_BYTES;
+		request.data = (unsigned char *)frame + prefix;
+		request.size = total - prefix;
 		interrupt_request = (SceUdcdDeviceRequest){
 			.endpoint = obs_interrupt,
 			.data = frame,
 			.attributes = SCE_UDCD_DEVICE_REQUEST_ATTR_PHYCONT,
-			.size = VS_INTERRUPT_BYTES,
+			.size = prefix,
 			.onComplete = interrupt_complete
 		};
 	}

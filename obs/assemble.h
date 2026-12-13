@@ -18,11 +18,14 @@ static inline bool join_part(struct pair frames[DEPTH], const struct vs_receiver
 			     const uint8_t *bytes, unsigned part, size_t length)
 {
 	struct vs_stamp stamp;
+	if (!vs_wire_mode_valid(receiver->mode))
+		return false;
+	size_t image_bytes = vs_image_bytes(receiver->mode & VS_SIZE_MASK);
 	if ((part != PREFIX && part != SUFFIX) || length <= sizeof(stamp) ||
-	    length > VS_IMAGE_BYTES + sizeof(stamp))
+	    length > image_bytes + sizeof(stamp))
 		return false;
 	size_t payload = length - sizeof(stamp);
-	size_t split = part == PREFIX ? payload : VS_IMAGE_BYTES - payload;
+	size_t split = part == PREFIX ? payload : image_bytes - payload;
 	if (part == PREFIX)
 		memcpy(&stamp, bytes, sizeof(stamp));
 	else
@@ -39,7 +42,7 @@ static inline bool join_part(struct pair frames[DEPTH], const struct vs_receiver
 	if (part == PREFIX)
 		memcpy(p->pixels, bytes + sizeof(stamp), split);
 	else
-		memcpy(p->pixels + split, bytes, VS_IMAGE_BYTES - split);
+		memcpy(p->pixels + split, bytes, image_bytes - split);
 	p->parts |= part;
 	if (p->parts == (PREFIX | SUFFIX)) {
 		receiver->frame(receiver->context, &p->stamp, p->pixels);

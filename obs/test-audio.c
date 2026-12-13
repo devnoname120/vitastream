@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "audio.c"
+#include "receiver.h"
 
 static float stereo[768][2];
 static unsigned samples;
@@ -79,6 +80,71 @@ static void test_pcm(obs_source_t *source)
 	assert(polls == BLOCKS + 1);
 }
 
+static void check_rates(obs_property_t *rates, bool hd)
+{
+	static const char *labels[] = {"60 FPS (overdrive)", "59.94 FPS (vita default)",
+				       "30 FPS", "29.97 FPS"};
+	static const int values[] = {6000, 5994, 3000, 2997};
+	size_t count = hd ? 2 : 4;
+	assert(obs_property_list_item_count(rates) == count);
+	for (size_t i = 0; i < count; i++) {
+		size_t j = hd ? i + 2 : i;
+		assert(!strcmp(obs_property_list_item_name(rates, i), labels[j]));
+		assert(obs_property_list_item_int(rates, i) == values[j]);
+	}
+}
+
+static void test_modes(obs_source_t *source)
+{
+	obs_properties_t *props = obs_source_properties(source);
+	obs_property_t *resolution = obs_properties_get(props, "resolution");
+	obs_property_t *fps = obs_properties_get(props, "fps");
+	assert(!obs_properties_get(props, "panel_60"));
+	assert(resolution && obs_property_get_type(resolution) == OBS_PROPERTY_LIST);
+	assert(fps && obs_property_get_type(fps) == OBS_PROPERTY_LIST);
+	assert(obs_property_list_item_count(resolution) == VS_SIZE_COUNT);
+	obs_data_t *settings = obs_source_get_settings(source);
+	assert(obs_data_get_int(settings, "resolution") == VS_NATIVE);
+	assert(obs_data_get_int(settings, "fps") == 5994);
+	check_rates(fps, false);
+	unsigned seen = 0;
+	for (size_t i = 0; i < VS_SIZE_COUNT; i++) {
+		unsigned size = obs_property_list_item_int(resolution, i);
+		assert(size < VS_SIZE_COUNT);
+		seen |= 1u << size;
+		obs_data_set_int(settings, "resolution", size);
+		obs_property_modified(resolution, settings);
+		check_rates(fps, size == VS_720);
+	}
+	assert(seen == (1u << VS_SIZE_COUNT) - 1);
+	for (int rate = 5994; rate <= 6000; rate += 6) {
+		obs_data_set_int(settings, "fps", rate);
+		obs_data_set_int(settings, "resolution", VS_720);
+		assert(obs_property_modified(resolution, settings));
+		assert(obs_data_get_int(settings, "fps") == rate / 2);
+		check_rates(fps, true);
+		obs_data_set_int(settings, "resolution", VS_NATIVE);
+		assert(obs_property_modified(resolution, settings));
+		check_rates(fps, false);
+	}
+	obs_data_release(settings);
+	obs_properties_destroy(props);
+
+	/* A saved checkbox migrates even if no properties window is opened. */
+	for (int enabled = 0; enabled <= 1; enabled++) {
+		obs_data_t *legacy = obs_data_create();
+		obs_data_set_bool(legacy, "panel_60", enabled);
+		obs_source_t *prior = obs_source_create_private("vitastream_usb", "Legacy", legacy);
+		assert(prior);
+		settings = obs_source_get_settings(prior);
+		assert(obs_data_get_int(settings, "fps") == (enabled ? 6000 : 5994));
+		assert(!obs_data_has_user_value(settings, "panel_60"));
+		obs_data_release(settings);
+		obs_source_release(prior);
+		obs_data_release(legacy);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 3 && obs_startup("en-US", NULL, NULL));
@@ -97,20 +163,7 @@ int main(int argc, char **argv)
 
 	obs_source_t *source = obs_source_create("vitastream_usb", "Test", NULL, NULL);
 	assert(source && (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO));
-	obs_properties_t *props = obs_source_properties(source);
-	obs_property_t *mode = obs_properties_get(props, "panel_60");
-	assert(mode && obs_property_get_type(mode) == OBS_PROPERTY_BOOL);
-	obs_properties_destroy(props);
-	obs_data_t *settings = obs_source_get_settings(source);
-	assert(!obs_data_get_bool(settings, "panel_60"));
-	obs_data_release(settings);
-	settings = obs_data_create();
-	obs_data_set_bool(settings, "panel_60", true);
-	obs_source_update(source, settings);
-	obs_data_release(settings);
-	settings = obs_source_get_settings(source);
-	assert(obs_data_get_bool(settings, "panel_60"));
-	obs_data_release(settings);
+	test_modes(source);
 	obs_source_set_audio_mixers(source, 0);
 	obs_source_load(source);
 	assert(obs_source_get_audio_mixers(source) == 0x3f);
@@ -122,6 +175,6 @@ int main(int argc, char **argv)
 	obs_source_release(source);
 	obs_wait_for_destroy_queue();
 	obs_shutdown();
-	puts("VitaStream OBS stereo, timestamps, queue capacity, mixer migration and panel mode passed");
+	puts("VitaStream OBS stereo, timestamps, queue capacity, mixer migration and capture modes passed");
 	return 0;
 }

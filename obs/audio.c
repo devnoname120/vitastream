@@ -1,73 +1,13 @@
-#include "audio.h"
-#include <CoreAudio/CoreAudio.h>
-#include <CoreAudio/HostTime.h>
-#include <stdatomic.h>
+#include "audio-internal.h"
 #include <util/platform.h>
 #include <string.h>
 
-/* The UAC stream on interface 3 has a stable UID even when a second
- * Vita is connected. Never fall back to the Mac's default microphone. */
-static AudioDeviceID vita_input(void)
+void vs_audio_push(struct vs_audio *a, const void *pcm, enum audio_format format,
+		   unsigned frames, uint64_t start)
 {
-	CFStringRef uid = CFSTR("AppleUSBAudioEngine:SONY:vitastream:vitastream:3");
-	AudioObjectPropertyAddress property = {
-		kAudioHardwarePropertyTranslateUIDToDevice,
-		kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
-	};
-	AudioDeviceID device = kAudioObjectUnknown;
-	UInt32 size = sizeof(device);
-	if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &property, sizeof(uid),
-				       &uid, &size, &device) != noErr)
-		return kAudioObjectUnknown;
-	return device;
-}
-
-enum { RATE = 48000, FRAMES = 512, BLOCKS = 32 };
-
-/* The HAL timestamp is for USB input on the Mac. The Vita's monitor,
- * PCM ring and queued isochronous requests have already delayed the mix.
- * Retail pulse tests against the rendered scan measured about 50 ms. */
-#define VS_AUDIO_DELAY_NS 50000000ULL
-
-struct block {
-	uint64_t timestamp;
-	uint32_t frames;
-	float pcm[FRAMES][2];
-};
-
-struct vs_audio {
-	AudioDeviceID device;
-	AudioDeviceIOProcID proc;
-	atomic_uint written, read;
-	unsigned overruns;
-	struct block queue[BLOCKS];
-};
-
-/* The CoreAudio I/O thread only copies into preallocated storage. Avoid
- * locks, allocation, logging and calls into the OBS mixer on this thread. */
-static OSStatus input(AudioDeviceID device, const AudioTimeStamp *now,
-		      const AudioBufferList *data, const AudioTimeStamp *time,
-		      AudioBufferList *out, const AudioTimeStamp *out_time, void *context)
-{
-	(void)device;
-	(void)now;
-	(void)out;
-	(void)out_time;
-	struct vs_audio *a = context;
-	if (!(time->mFlags & kAudioTimeStampHostTimeValid) || data->mNumberBuffers != 1)
-		return noErr;
-	const AudioBuffer *b = &data->mBuffers[0];
-	if (!b->mData || b->mNumberChannels != 2)
-		return noErr;
-
-	/* CoreAudio host time and os_gettime_ns() both use mach_absolute_time.
-	 * Keep the first sample's timestamp independent of USB callback jitter. */
-	uint64_t start = AudioConvertHostTimeToNanos(time->mHostTime);
 	if (start < VS_AUDIO_DELAY_NS)
-		return noErr;
+		return;
 	start -= VS_AUDIO_DELAY_NS;
-	const float (*pcm)[2] = b->mData;
-	unsigned frames = b->mDataByteSize / sizeof(*pcm);
 	for (unsigned i = 0; i < frames; i += FRAMES) {
 		unsigned w = atomic_load_explicit(&a->written, memory_order_relaxed);
 		if (w - atomic_load_explicit(&a->read, memory_order_acquire) >= BLOCKS) {
@@ -77,10 +17,20 @@ static OSStatus input(AudioDeviceID device, const AudioTimeStamp *now,
 		struct block *block = &a->queue[w % BLOCKS];
 		block->timestamp = start + (uint64_t)i * 1000000000 / RATE;
 		block->frames = frames - i < FRAMES ? frames - i : FRAMES;
-		memcpy(block->pcm, pcm + i, block->frames * sizeof(*pcm));
+		if (!pcm) {
+			memset(block->pcm, 0, block->frames * sizeof(block->pcm[0]));
+		} else if (format == AUDIO_FORMAT_16BIT) {
+			const int16_t *samples = pcm;
+			for (unsigned j = 0; j < block->frames; j++) {
+				block->pcm[j][0] = samples[2 * (i + j)] / 32768.0f;
+				block->pcm[j][1] = samples[2 * (i + j) + 1] / 32768.0f;
+			}
+		} else {
+			memcpy(block->pcm, (const float *)pcm + 2 * i,
+			       block->frames * sizeof(block->pcm[0]));
+		}
 		atomic_store_explicit(&a->written, w + 1, memory_order_release);
 	}
-	return noErr;
 }
 
 /* On a cold open the HAL can deliver around 270 ms of buffers, pause
@@ -95,6 +45,8 @@ void vs_audio_prime(struct vs_audio *a, bool (*running)(void *), void *context)
 	while (running(context) && os_gettime_ns() < deadline) {
 		unsigned r = atomic_load_explicit(&a->read, memory_order_relaxed);
 		if (r == atomic_load_explicit(&a->written, memory_order_acquire)) {
+			if (a->input && !vs_input_poll(a))
+				break;
 			os_sleep_ms(5);
 			continue;
 		}
@@ -109,8 +61,10 @@ void vs_audio_prime(struct vs_audio *a, bool (*running)(void *), void *context)
 	}
 }
 
-void vs_audio_pump(struct vs_audio *a, obs_source_t *source, uint64_t epoch, uint64_t first_video)
+bool vs_audio_pump(struct vs_audio *a, obs_source_t *source, uint64_t epoch, uint64_t first_video)
 {
+	if (a->input && !vs_input_poll(a))
+		return false;
 	unsigned end = atomic_load_explicit(&a->written, memory_order_acquire);
 	unsigned r = atomic_load_explicit(&a->read, memory_order_relaxed);
 	while (r != end) {
@@ -138,49 +92,27 @@ void vs_audio_pump(struct vs_audio *a, obs_source_t *source, uint64_t epoch, uin
 		obs_source_output_audio(source, &audio);
 		atomic_store_explicit(&a->read, ++r, memory_order_release);
 	}
+	return true;
 }
 
-struct vs_audio *vs_audio_start(void)
+struct vs_audio *vs_audio_start(struct libusb_device *device)
 {
-	AudioDeviceID device = vita_input();
-	if (device == kAudioObjectUnknown)
-		return NULL;
-
-	/* The Vita sends S16LE. The macOS HAL presents interleaved float32. */
-	AudioObjectPropertyAddress property = {
-		kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeInput,
-		kAudioObjectPropertyElementMain
-	};
-	AudioStreamBasicDescription fmt = {0};
-	UInt32 size = sizeof(fmt);
-	if (AudioObjectGetPropertyData(device, &property, 0, NULL, &size, &fmt) != noErr ||
-	    fmt.mFormatID != kAudioFormatLinearPCM || fmt.mSampleRate != RATE ||
-	    fmt.mChannelsPerFrame != 2 || fmt.mBitsPerChannel != 32 ||
-	    fmt.mBytesPerFrame != 2 * sizeof(float) || !(fmt.mFormatFlags & kAudioFormatFlagIsFloat) ||
-	    (fmt.mFormatFlags & (kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsBigEndian)))
-		return NULL;
-
 	struct vs_audio *a = bzalloc(sizeof(*a));
-	a->device = device;
 	atomic_init(&a->read, 0);
 	atomic_init(&a->written, 0);
-	OSStatus rc = AudioDeviceCreateIOProcID(device, input, a, &a->proc);
-	if (rc == noErr) {
-		rc = AudioDeviceStart(device, a->proc);
-		if (rc == noErr)
-			return a;
-		AudioDeviceDestroyIOProcID(device, a->proc);
+	a->input = vs_input_open(a, device);
+	if (!a->input) {
+		bfree(a);
+		return NULL;
 	}
-	bfree(a);
-	return NULL;
+	return a;
 }
 
 void vs_audio_stop(struct vs_audio *a)
 {
 	if (!a)
 		return;
-	AudioDeviceStop(a->device, a->proc);
-	AudioDeviceDestroyIOProcID(a->device, a->proc);
+	vs_input_close(a->input);
 	if (a->overruns)
 		blog(LOG_WARNING, "[VitaStream] %u audio queue overruns", a->overruns);
 	bfree(a);

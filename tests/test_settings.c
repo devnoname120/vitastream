@@ -19,12 +19,16 @@ static struct {
 	char created[128];
 	size_t written;
 	uint64_t time;
-	int power_ticks, power_result;
+	int power_ticks, power_result, display_ticks, wake_requests, dark;
 } mock;
 
 uint64_t ksceKernelGetSystemTimeWide(void) { return mock.time; }
 int ksceKernelPowerTick(SceKernelPowerTickType type)
 {
+	if (type == SCE_KERNEL_POWER_TICK_DISABLE_OLED_DIMMING) {
+		mock.display_ticks++;
+		return 0;
+	}
 	assert(type == SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
 	mock.power_ticks++;
 	return mock.power_result;
@@ -80,12 +84,20 @@ int ksceIoClose(SceUID fd)
 	return 0;
 }
 static int panel_on(void) {mock.on++; return mock.fail_on ? -71 : 0;}
-static int panel_off(void) {mock.off++; return mock.fail_off ? -72 : 0;}
-static int panel_brightness(void) {mock.get_brightness++; return mock.fail_brightness ? -73 : 812;}
+static int display_on(void) {mock.wake_requests++; return 0;}
+static int panel_off(void)
+{
+	mock.off++;
+	if (mock.fail_off) return -72;
+	mock.dark = 1;
+	return 0;
+}
+static int panel_brightness(void) {mock.get_brightness++; return mock.fail_brightness ? -73 : (mock.dark ? 0 : 812);}
 static int panel_set_brightness(int value)
 {
 	assert(value == 812); mock.set_brightness++;
 	if (mock.brightness_busy) {mock.brightness_busy--; return (int)0x803F0A05;}
+	mock.dark = 0;
 	return 0;
 }
 int ksceKernelDelayThread(SceUInt32 microseconds)
@@ -99,6 +111,11 @@ int module_get_export_func(SceUID pid, const char *module, uint32_t library,
 	const uint32_t oled[] = {0x4C7836C7, 0xBC84602E, 0x43EF811A, 0xF9624C47};
 	const uint32_t lcd[] = {0x5F4124AB, 0x1A0A7519, 0x3A6D6AC3, 0x581D3A87};
 	const uint32_t *nids;
+	if (!strcmp(module, "ScePower")) {
+		assert(library == 0x1590166F && nid == 0x3EA75C88);
+		*function = (uintptr_t)display_on;
+		return 0;
+	}
 	if (!strcmp(module, "SceOled")) {
 		assert(library == 0x60C7478A); if (!mock.oled) return -1; nids = oled;
 	} else {
@@ -210,43 +227,70 @@ int main(void)
 	test_nosleep_policy();
 	vitastream_settings_load();
 	assert(vitastream_settings_speakers_on() && !mock.reads && !mock.closes);
-	assert(vitastream_screen_update(1) == 0 && !mock.off);
+	assert(vitastream_screen_update(1, 0) == 0 && !mock.off);
 	mock.text = "screen=off\nspeakers=on";
 	vitastream_settings_load();
 	assert(vitastream_settings_speakers_on() && mock.reads == 1 && mock.closes == 1);
-	assert(vitastream_screen_update(0) == 0 && !mock.off);
-	assert(vitastream_screen_update(1) < 0 && !mock.off); /* no panel/TV */
+	assert(vitastream_screen_update(0, 0) == 0 && !mock.off);
+	assert(vitastream_screen_update(1, 0) < 0 && !mock.off); /* no panel/TV */
 	mock.oled = mock.lcd = 1;
-	assert(vitastream_screen_update(1) < 0 && !mock.off); /* ambiguous, never guess */
+	assert(vitastream_screen_update(1, 0) < 0 && !mock.off); /* ambiguous, never guess */
 #ifdef TEST_LCD
 	mock.oled = 0;
 #else
 	mock.lcd = 0;
 #endif
 	mock.fail_lookup = 1;
-	assert(vitastream_screen_update(1) == -1 && !mock.off);
+	assert(vitastream_screen_update(1, 0) == -1 && !mock.off);
 	mock.fail_lookup = 0; mock.fail_brightness = 1;
-	assert(vitastream_screen_update(1) == -73 && !mock.off);
+	assert(vitastream_screen_update(1, 0) == -73 && !mock.off);
 	mock.fail_brightness = 0; mock.fail_off = 1;
-	assert(vitastream_screen_update(1) == -72 && mock.off == 1 && !mock.on);
+	assert(vitastream_screen_update(1, 0) == -72 && mock.off == 1 && !mock.on);
 	mock.fail_off = 0;
-	assert(vitastream_screen_update(1) == 0 && mock.off == 2);
-	assert(vitastream_screen_update(1) == 0 && mock.off == 2);
+	assert(vitastream_screen_update(1, 0) == 0 && mock.off == 2);
+	assert(vitastream_screen_update(1, 0) == 0 && mock.off == 2);
 	mock.fail_on = 1;
 #ifdef TEST_LCD
 	assert(vitastream_screen_restore() == -71 && !mock.set_brightness);
 	mock.fail_on = 0;
-	assert(vitastream_screen_update(0) == 0 && mock.set_brightness == 1);
-	assert(vitastream_screen_update(0) == 0 && mock.set_brightness == 1);
+	assert(vitastream_screen_update(0, 0) == 0 && mock.set_brightness == 1);
+	assert(vitastream_screen_update(0, 0) == 0 && mock.set_brightness == 1);
 #else
 	mock.brightness_busy = 2;
 	assert(vitastream_screen_restore() == 0 && !mock.on && mock.set_brightness == 3 && mock.delays == 2);
-	assert(vitastream_screen_update(0) == 0 && mock.set_brightness == 3);
+	assert(vitastream_screen_update(0, 0) == 0 && mock.set_brightness == 3);
 #endif
 	mock.text = "screen=off\nspeakers=broken";
 	vitastream_settings_load();
 	assert(vitastream_settings_speakers_on());
-	assert(vitastream_screen_update(1) == 0 && mock.off == 2);
+	assert(vitastream_screen_update(1, 0) == 0 && mock.off == 2);
+	/* A live request overrides screen=on without rewriting it, and
+	 * releasing the request or stopping restores the saved brightness. */
+	assert(!vitastream_screen_blanked());
+	int writes = mock.writes;
+	mock.fail_on = 0;
+	assert(vitastream_screen_update(1, 1) == 0 && vitastream_screen_blanked());
+	assert(vitastream_screen_update(1, 1) == 0 && mock.off == 3);
+	assert(vitastream_screen_update(1, 0) == 0 && !vitastream_screen_blanked());
+	assert(vitastream_screen_update(1, 1) == 0 && mock.off == 4);
+	assert(vitastream_screen_update(0, 1) == 0 && !vitastream_screen_blanked());
+	assert(vitastream_screen_update(1, 0) == 0 && mock.off == 4);
+	assert(mock.writes == writes);
+	assert(mock.wake_requests == 2 && mock.display_ticks == 2);
+	mock.dark = 1;
+	assert(vitastream_screen_update(1, 1) == 0);
+	assert(vitastream_screen_update(0, 0) == 0 && mock.dark);
+	assert(mock.wake_requests == 2 && mock.off == 4);
+	mock.dark = 0;
+	assert(vitastream_screen_update(1, 1) == 0 && mock.dark);
+	mock.dark = 0; /* system restored brightness while the source is live */
+	mock.time += 1000000;
+	assert(vitastream_screen_update(1, 1) == 0 && mock.dark && mock.off == 6);
+	assert(vitastream_screen_update(0, 0) == 0 && mock.wake_requests == 3);
+	mock.text = "nosleep=off";
+	vitastream_settings_load();
+	assert(vitastream_screen_update(1, 1) == 0 && mock.display_ticks == 4);
+	assert(vitastream_screen_update(1, 0) == 0 && !mock.dark);
 	mock.fail_read = 1;
 	vitastream_settings_load();
 	assert(vitastream_settings_speakers_on() && mock.reads == mock.closes);

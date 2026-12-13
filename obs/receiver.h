@@ -25,13 +25,16 @@ static inline uint64_t vs_frame_duration(uint32_t vblank, unsigned scans, bool h
 	return (scans / 2) * period + (scans & 1) * vs_video_period(vblank);
 }
 
+struct libusb_device;
+
 struct vs_receiver {
 	void *context;
 	bool (*running)(void *);
 	void (*frame)(void *, const struct vs_stamp *, const uint8_t *);
-	void (*service)(void *);
+	void (*service)(void *, struct libusb_device *);
 	unsigned mode;
 	bool (*configure)(void *, unsigned wire_mode);
+	unsigned (*outputs)(void *);
 };
 
 /* One streaming session, including draining USB callbacks on stop.

@@ -1,0 +1,131 @@
+name: Build VitaStream
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  vita:
+    name: Vita / ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { variant: webcam, obs_usb: 0 }
+          - { variant: obs, obs_usb: 1 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build kernel plugin with VitaSDK
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src \
+            vitasdk/vitasdk@sha256:670d6569aac2e316195372568adde3a9ce2d84aae600167321dbfab4fa7993de \
+            make -j2 OBS_USB=${{ matrix.obs_usb }} vitastream.skprx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitaStream-vita-${{ matrix.variant }}
+          path: vitastream.skprx
+          if-no-files-found: error
+
+  obs:
+    name: OBS / ${{ matrix.os }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows]
+        arch: [x64, arm64]
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build gcc libc6-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure native Linux build
+        if: matrix.os == 'linux'
+        run: |
+          apt-get install -y --no-install-recommends pkg-config libobs-dev libsimde-dev \
+            libusb-1.0-0-dev libasound2-dev libx11-dev libgl1-mesa-dri xvfb xauth
+          cmake -S obs -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Configure Windows cross-build
+        if: matrix.os == 'windows'
+        run: |
+          apt-get install -y --no-install-recommends curl unzip bzip2 make
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            apt-get install -y --no-install-recommends xz-utils
+            curl -q -fsSL --retry 3 -o llvm.tar.xz \
+              https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64.tar.xz
+            echo 'b2cf20bc5e8ca2a1c9a15b4d060ab8de51cde47df4c98dd3eb4e7fab755bf4b7  llvm.tar.xz' | sha256sum -c -
+            mkdir -p /tmp/llvm-mingw
+            tar -xf llvm.tar.xz --strip-components=1 -C /tmp/llvm-mingw
+            export PATH="/tmp/llvm-mingw/bin:$PATH"
+            echo /tmp/llvm-mingw/bin >> "$GITHUB_PATH"
+            compiler=aarch64-w64-mingw32-clang
+          else
+            apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 7zip
+            compiler=x86_64-w64-mingw32-gcc
+          fi
+          obs/windows-deps.sh build/deps "${{ matrix.arch }}"
+          cmake -S obs -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER="$compiler" -DBUILD_TESTING=ON
+      - run: cmake --build build --parallel 2
+      - name: Test Linux plugin with libobs
+        if: matrix.os == 'linux'
+        run: xvfb-run -a ctest --test-dir build --output-on-failure
+      - run: cmake --install build --prefix "$PWD/package"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VitaStream-OBS-${{ matrix.os }}-${{ matrix.arch }}
+          path: package/
+          if-no-files-found: error
+
+  mac:
+    name: OBS / macOS / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            variant: Apple
+            sha256: 92212873b6f84c54285203cac3f846590ac00dfad76b312cf266100ff5edf0c8
+          - arch: x64
+            runner: macos-15-intel
+            variant: Intel
+            sha256: 45269723d1265563524cb3d635fe090a0b0e1104e3a2eb02ee5355bd16742903
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run host tests
+        if: matrix.arch == 'arm64'
+        run: make -j3 test
+      - name: Build and package macOS plugin
+        run: |
+          brew install libusb pkgconf
+          curl -q -fsSL --retry 3 -o obs.dmg \
+            https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-macOS-${{ matrix.variant }}.dmg
+          echo '${{ matrix.sha256 }}  obs.dmg' | shasum -a 256 -c -
+          mountpoint="$RUNNER_TEMP/obs-image"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" obs.dmg
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          make -C obs OBS_APP="$mountpoint/OBS.app"
+          codesign --verify --strict builds/obs/vitastream.plugin
+          ditto -c -k --keepParent builds/obs/vitastream.plugin "VitaStream-OBS-macos-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          archive: false
+          path: VitaStream-OBS-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error

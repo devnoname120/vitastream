@@ -1,15 +1,24 @@
-# VitaStream USB for OBS on macOS
+# VitaStream USB for OBS on macOS, Windows and Linux
 
 This OBS source captures uncompressed NV12 video and 48 kHz stereo
 audio from the Vita. New sources default to native 960×544 at 59.94 FPS.
 All USB reads and frame assembly run inside OBS. No companion application
 or virtual camera is required.
 
+Install the [Vita plugin](#vita) and one host plugin for
+[macOS](#macos), [Windows](#windows) or [Linux](#linux).
+Choose the archive matching the architecture of the OBS process. Use
+`arm64` for native ARM64 OBS, including Apple Silicon, and `x64` for Intel
+or AMD 64-bit OBS, including x64 OBS running under emulation.
+
+The current Vita build asks Windows to load WinUSB automatically on the
+OBS interface. Linux needs access to the USB device and its ALSA input.
+
 ## Use
 
 1. Install the matching Vita build below. Use `lowmemory=off` and connect the
    Vita directly to a high-speed USB port. A shared hub can limit throughput.
-2. Restart OBS after installing the Mac plugin. Choose **Settings → Video**
+2. Restart OBS after installing the host plugin. Choose **Settings → Video**
    to set your canvas, output size and output FPS. Use 960×544 for a 1:1
    image at native resolution.
 3. In **Sources → +** choose **VitaStream USB**. The source starts when
@@ -19,18 +28,37 @@ or virtual camera is required.
 4. **VitaStream USB** also appears in the Audio Mixer. It captures the
    Vita's 48 kHz stereo mix automatically. Disable any separate **Audio Input
    Capture** for this Vita to avoid doubling the audio. To hear it through
-   the Mac as well as record it, select **Monitor and Output** in Advanced
+   your computer as well as record it, select **Monitor and Output** in Advanced
    Audio Properties and use headphones or speakers as the monitoring device.
 
 Existing scenes from the video-only version get the default OBS audio tracks
 on first load if none were assigned. Later track selections are preserved.
-The plugin opens the Vita's USB audio device by UID. If it is unavailable,
+The plugin selects the Vita's USB audio input. If it is unavailable,
 video continues and the plugin retries without falling back to the default
-microphone. Allow OBS microphone access in macOS if prompted.
+microphone. Allow OBS microphone access if prompted.
 
 The source reports full-range BT.601 NV12. OBS applies its own color
 conversion, scaling and recording settings downstream. A lossy recording
 preset can still introduce encoding artifacts.
+
+## Local Vita outputs
+
+In **VitaStream USB → Properties**, two checkboxes control the handheld
+independently. Both are off by default. Changes apply while the source is
+capturing, including in preview, without restarting the stream.
+
+- **Turn off Vita screen while capturing** blanks the local OLED or LCD.
+  The game continues to run and OBS still receives the picture. Clearing
+  the option or stopping capture restores a display blanked by the plugin.
+- **Mute Vita speakers and headphones while capturing** stops local playback
+  of the USB audio mix. The OBS mixer and recording still receive stereo PCM.
+  This requires active USB audio capture and applies to the built-in speakers
+  and wired headphone output. Other routing owners such as Bluetooth are left alone.
+
+OBS saves the checkboxes with the source. They do not edit `vitastream.cfg`
+or the system volume. Unchecked options follow the console settings, so
+`screen=off` and `speakers=off` in the file still apply. Install matching
+Vita and host plugins for local output control.
 
 ## Capture modes
 
@@ -49,7 +77,7 @@ Use **Transform → Fit to Screen** to fit the new picture if needed.
 | 480×272 | 60, 59.94, 30, 29.97 |
 
 Switching to 720p changes 60 to 30 and 59.94 to 29.97. The Vita sends
-native 960×544 and the Mac upscales it with the OBS bicubic scaler.
+native 960×544 and the host upscales it with the OBS bicubic scaler.
 The three smaller sizes use the Vita's hardware scaler before USB transfer.
 Changing either option briefly restarts the video stream. The USB audio
 input stays open across live changes.
@@ -74,6 +102,8 @@ rendering speed can show the same image over several refreshes.
 
 ## Build and install
 
+### Vita
+
 Use the project's VitaSDK toolchain. From the repository root, rebuild the
 Vita kernel plugin with the optional USB interface enabled. Clean when
 switching build options because Make does not track flag changes.
@@ -87,6 +117,8 @@ Install the generated `vitastream.skprx` at the [normal VitaStream
 path](../README.md#download-and-installation) and reboot. Keep only one
 VitaStream kernel plugin enabled. The standard build and the published 2.3
 release lack the OBS interface.
+
+### macOS
 
 The Mac build requires Xcode Command Line Tools, a release of OBS Studio in
 `/Applications`, pkg-config and libusb. It downloads the headers for the
@@ -103,6 +135,140 @@ The installer writes only the plugin bundle under
 To uninstall, quit OBS and remove that bundle. To restore the original
 USB layout, rebuild the Vita plugin without `OBS_USB=1` and reboot.
 
+### Windows
+
+1. Close OBS. Extract the `vitastream` folder into
+   `C:\ProgramData\obs-studio\plugins\`. Check that the resulting file is
+   `C:\ProgramData\obs-studio\plugins\vitastream\bin\64bit\vitastream.dll`.
+   The x64 and ARM64 packages use the same path. Install one at a time.
+2. Connect the Vita with the current OBS build active. Allow Windows to
+   finish device setup. It should select its built-in WinUSB driver for
+   interface 4 automatically. Leave the webcam, USB audio and composite
+   parent drivers intact.
+3. Open OBS and add **VitaStream USB**. The plugin uses the Windows device
+   container ID to select the matching WASAPI capture endpoint. Make sure
+   desktop apps can use audio inputs. No separate libusb DLL is needed.
+
+If the source cannot connect, check Device Manager for
+`USB\VID_054C&PID_1337&MI_04`. The expected compatible ID is
+`USB\MS_COMP_WINUSB` and the expected driver is `winusb.inf`. If this
+interface is missing or has no driver, first verify the Vita kernel build
+and reconnect the USB cable. Older Vita builds lack automatic binding.
+
+The Vita advertises Microsoft OS 2.0 descriptors in BOS and supports
+the legacy OS string at index `0xee` for hosts that omit BOS. Both sets
+identify only the OBS function. The legacy requests use SceUdcd's existing
+vendor dispatch only while VitaStream owns the bus. Other USB owners keep
+their original request handling.
+
+The Windows builds use MinGW-w64 and OBS 33.0.3. To
+cross-compile for x64 on Debian, install `gcc-mingw-w64-x86-64-win32`, `cmake`,
+`ninja-build`, `curl`, `ca-certificates`, `unzip`, `7zip` and `bzip2`. Run
+from the repository root. The helper verifies dependency checksums before
+extracting the headers and libraries.
+
+```sh
+obs/windows-deps.sh builds/obs-win/deps
+cmake -S obs -B builds/obs-win -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc
+cmake --build builds/obs-win
+cmake --install builds/obs-win --prefix "$PWD/builds/windows-x64"
+```
+
+For ARM64, install `make` and put the `bin` directory from
+[LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases) on `PATH`.
+The [workflow](../.github/workflows/build.yml) pins the toolchain used for
+this build. The helper downloads native ARM64 OBS and compiles libusb
+from the verified source archive. Use separate build directories.
+
+```sh
+obs/windows-deps.sh builds/obs-win-arm64/deps arm64
+cmake -S obs -B builds/obs-win-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=aarch64-w64-mingw32-clang
+cmake --build builds/obs-win-arm64
+cmake --install builds/obs-win-arm64 --prefix "$PWD/builds/windows-arm64"
+```
+
+### Linux
+
+Use a native installation of OBS. Extract the `vitastream` folder under
+`~/.config/obs-studio/plugins/` or build against the distribution's libobs.
+The following commands use Debian packages on both x64 and ARM64.
+
+```sh
+sudo apt install build-essential cmake ninja-build pkg-config libobs-dev libsimde-dev libusb-1.0-0-dev libasound2-dev
+cmake -S obs -B builds/obs-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build builds/obs-linux
+cmake --install builds/obs-linux --prefix "$HOME/.config/obs-studio/plugins"
+```
+
+If OBS reports `LIBUSB_ERROR_ACCESS`, install the included udev rule on a
+systemd desktop, then unplug and reconnect the Vita. The rule grants the
+active local user access to USB device `054c:1337`.
+
+```sh
+sudo install -m 0644 "$HOME/.config/obs-studio/plugins/vitastream/data/70-vitastream.rules" /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+```
+
+The plugin matches `/proc/asound/card*/usbbus` to the claimed USB device and
+opens the matching ALSA hardware capture input at 48 kHz stereo. Close other
+applications recording from that input if the device is busy. Sandboxed
+OBS packages such as Flatpak may require different permissions and packaging.
+
+### Verification
+
+The Linux and Windows builds accept `-DBUILD_TESTING=ON`. On Linux install
+`libx11-dev`, `xvfb` and `xauth` and run
+`xvfb-run -a ctest --test-dir builds/obs-linux --output-on-failure` after
+building. On Windows copy `test-audio.exe` and `vitastream.dll` alongside
+`obs.dll` in a temporary OBS tree and run
+`test-audio.exe .\vitastream.dll libobs-d3d11.dll` from that directory.
+These checks load the source in libobs and feed synthetic PCM. ARM64 and
+x64 passed with OBS 33.0.3 on Windows 11 in Parallels and macOS, and
+libobs 30.2.3 on Debian 13. The Linux packages use glibc 2.34 or later,
+libobs.so.0, libusb-1.0.so.0 and libasound.so.2.
+
+### Physical USB checks
+
+A retail Vita running the same kernel build was connected to Windows 11
+through Parallels, Debian 13 through OrbStack and macOS directly. The
+Windows guest saw USB 2.00 without BOS and selected `winusb.inf` through the
+legacy descriptor. Its webcam and audio functions kept `usbvideo` and
+`usbaudio`. The Mac read both descriptor sets byte for byte.
+
+The first tests used x64 OBS in both VMs and native ARM64 OBS on the Mac.
+They counted USB vblanks and separately decoded a moving marker from
+rendered pictures. The 30 FPS test expected every second
+vblank. All rows had continuous source audio timestamps and stereo signal.
+
+| Host | Resolution and FPS | Received frames | Missing vblanks | Uneven transitions / readable pictures |
+| --- | --- | ---: | ---: | ---: |
+| Windows 11 VM | 960×544 at 60 | 1,230 | 49 | 99 / 1,277 |
+| Windows 11 VM | 896×504 at 60 | 1,471 | 0 | 0 / 1,468 |
+| Windows 11 VM | 960×544 at 30 | 389 | 0 | 0 / 386 |
+| Debian 13 VM | 960×544 at 60 | 1,803 | 0 | 1 / 1,800 |
+| macOS | 960×544 at 60 | 1,508 | 0 | 0 / 1,506 |
+
+Native ARM64 tests at the default 59.94 FPS used the same moving marker.
+The following runs had continuous stereo timestamps. Repeating the tests
+can produce different results. The first Linux run had 18 uneven transitions
+despite consecutive USB frames. Another Windows run at 960×544 had two
+audio timestamp jumps.
+
+| ARM64 host | Resolution | Received frames | Missing vblanks | Uneven transitions / readable pictures |
+| --- | --- | ---: | ---: | ---: |
+| Windows 11 VM | 960×544 | 1,013 | 55 | 112 / 1,066 |
+| Windows 11 VM | 896×504 | 1,767 | 0 | 0 / 1,764 |
+| Debian 13 VM | 960×544 | 1,716 | 0 | 0 / 1,713 |
+| macOS | 960×544 | 1,079 | 0 | 1 / 1,076 |
+
+The results describe these connections. Physical Windows and Linux hosts
+may schedule USB and rendering differently. Both VMs also exercised all
+four combinations of the local output controls. On returning the device
+from USB passthrough, reconnect the cable if the Mac lists the audio input
+but cannot start it.
+
 ## Panel timing
 
 The 60 Hz request is optional and applies only to the OBS interface.
@@ -115,7 +281,7 @@ scanline (about 28 µs). OBS uses a uniform 60 FPS presentation interval.
 
 The driver checks the primary head, SceLowio module revision, active
 timing table, cached frame area and current timing registers before
-changing anything. It restores the timing on suspend. The Mac uses a
+changing anything. It restores the timing on suspend. The receiver uses a
 flag in the frame stamp to select the corresponding video timestamps.
 The low 16 bits still hold the display counter.
 
@@ -145,14 +311,17 @@ The Vita waits for both DMA completions before reusing a buffer.
 The receiver checks lengths and matching stamps before assembling
 the image.
 
-Update both plugins together. The new Mac plugin can also receive
+Update both plugins together. The OBS plugin can also receive
 the native-only protocol 1 and 2 streams. With those versions the
-Mac performs scaling and half-rate selection after transfer, so smaller
+host performs scaling and half-rate selection after transfer, so smaller
 settings do not reduce USB traffic.
 
-CoreAudio supplies the first sample time of each input buffer. The plugin
-compensates for 50 ms of audio delay measured with the Vita monitor, PCM
-ring and USB queue active. Both audio and video use nanoseconds relative
+CoreAudio provides a host timestamp. WASAPI anchors device sample positions
+to the performance counter. ALSA uses the monotonic capture time and
+unread frame count to locate the first sample, then tracks PCM frames
+until an overrun or stall. All three backends compensate for the
+50 ms of audio delay measured on macOS with the Vita monitor, PCM ring
+and USB queue active. Both audio and video use nanoseconds relative
 to the same monotonic start time. This lets OBS apply the video presentation
 delay to the audio mix. Audio before the first picture is trimmed. A bounded
 queue moves stereo samples off the real-time callback before handing them

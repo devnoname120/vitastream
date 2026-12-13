@@ -99,10 +99,15 @@ coverage matrix and validation commands.
 
 ### Video
 
-The optional [VitaStream USB source for macOS OBS](obs/README.md#capture-modes)
-offers five resolutions and four frame rates with 48 kHz stereo audio.
+The optional [VitaStream USB source for OBS](obs/README.md#build-and-install)
+supports x64 and ARM64 builds of OBS on macOS, Windows and Linux. It offers
+five resolutions and four frame rates with 48 kHz stereo audio. The
+[Windows build](obs/README.md#windows)
+uses automatic WinUSB setup with the matching Vita plugin.
 The default is 960×544 at 59.94 FPS. The 1280×720 upscale supports 30
-and 29.97 FPS only.
+and 29.97 FPS only. [Local output controls](obs/README.md#local-vita-outputs)
+can blank the Vita screen and mute speakers or wired headphones independently
+during OBS capture.
 
 The standard webcam offers these modes.
 
@@ -130,6 +135,15 @@ or removing the plugin.
 
 Releases published before the rename contain `udcd_uvc.skprx`. Rename that
 downloaded file to `vitastream.skprx` to use the installation paths below.
+
+### Continuous builds
+
+The [GitHub Actions workflow](.github/workflows/build.yml) builds both Vita
+variants and the six desktop plugins on pushes, pull requests and manual
+runs. Download `VitaStream-vita-obs` for use with the OBS source and select
+the `VitaStream-OBS-<platform>-<architecture>` archive matching your OBS
+installation. For the standalone webcam build use `VitaStream-vita-webcam`.
+Both Vita archives contain a file named `vitastream.skprx`. Install only one.
 
 **Compilation**
 
@@ -221,7 +235,8 @@ nosleep=on
 
 - `screen=off` turns off the local OLED/LCD panel while the host captures video
   and/or audio. USB video continues. The panel and saved brightness are restored
-  after capture stops or disconnects. `screen=on` leaves the panel alone.
+  after capture stops or disconnects. With `screen=on`, OBS can still request
+  temporary blanking through the source properties.
 - `speakers=on` forwards captured PCM to the selected local output, so USB
   recording and local speaker/headphone playback can run together. It uses a
   private 4 KiB buffer, one PCM copy per block, and destination-paced DMA rather
@@ -233,10 +248,10 @@ nosleep=on
   and recovery when another app uses the camera. `1` and `0` are also accepted
   for this option.
 - `nosleep=on` prevents automatic suspend while USB video and/or audio capture
-  is active. It refreshes only the automatic-suspend idle timer, at most once
-  per second. When capture stops it stops refreshing the timer, allowing normal
-  automatic suspend again. It does not override the panel setting or block
-  manual sleep. `nosleep=off` leaves the suspend policy alone. `1` and `0` are
+  is active. It refreshes the automatic-suspend timer at most once per second.
+  While OBS temporarily blanks a lit panel it also keeps the display idle
+  timers from expiring. Normal idle behavior resumes after capture stops.
+  Manual sleep remains available. `nosleep=off` leaves the suspend policy alone. `1` and `0` are
   also accepted for this option.
 
 The file is read on plugin startup; reboot after editing it. `#` and `;` start

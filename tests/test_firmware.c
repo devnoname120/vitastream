@@ -57,6 +57,8 @@ static void reset(unsigned int revision)
 	memset(text, 0, sizeof(text));
 	memcpy(text[0] + FIRMWARE_UDCD_CONFIG_OFFSET,
 		g_udcd_config_context, sizeof(g_udcd_config_context));
+	memcpy(text[0] + FIRMWARE_UDCD_DISPATCH_OFFSET + 12,
+		g_udcd_dispatch_context, sizeof(g_udcd_dispatch_context));
 	memcpy(text[1] + 0x35C4, g_audio_capture_context, sizeof(g_audio_capture_context));
 	memcpy(text[1] + 0x7FD8, g_i2s_register_phys, sizeof(g_i2s_register_phys));
 	memcpy(text[2] + 0x5F0, g_dmac_callback_context, sizeof(g_dmac_callback_context));
@@ -105,6 +107,7 @@ int main(void)
 			text[module][module == 0 ? 0x128C : module == 1 ? 0x35C4 : 0x5F0] ^= 1;
 			reject();
 		}
+		reset(revision); text[0][FIRMWARE_UDCD_DISPATCH_OFFSET + 12] ^= 1; reject();
 		reset(revision); text[2][0x1DA4] ^= 1; reject();
 		reset(revision);
 		nids[1] = 0;

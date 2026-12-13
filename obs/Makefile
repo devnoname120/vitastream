@@ -27,11 +27,11 @@ $(BUILD)/config/obsconfig.h:
 	mkdir -p $(BUILD)/config
 	printf '#define OBS_RELEASE_CANDIDATE 0\n#define OBS_BETA 0\n' > $@
 
-$(BUNDLE)/Contents/MacOS/vitastream: vitastream.c audio.c audio.h receiver.c receiver.h assemble.h ../include/obs_usb.h Info.plist Makefile \
+$(BUNDLE)/Contents/MacOS/vitastream: vitastream.c audio.c audio-mac.c audio.h audio-internal.h receiver.c receiver.h assemble.h ../include/obs_usb.h Info.plist Makefile \
 	$(OBS_SRC)/libobs/obs-module.h $(SIMDE)/simde/x86/sse2.h $(BUILD)/config/obsconfig.h
 	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
 	cp Info.plist $(BUNDLE)/Contents/
-	$(CC) $(CFLAGS) -bundle -Wl,-exported_symbol,'_obs_module_*' vitastream.c audio.c receiver.c $(LIBS) -o $@
+	$(CC) $(CFLAGS) -bundle -Wl,-exported_symbol,'_obs_module_*' vitastream.c audio.c audio-mac.c receiver.c $(LIBS) -o $@
 	codesign --force --sign - $(BUNDLE)
 
 install: all
@@ -41,5 +41,5 @@ install: all
 
 .PHONY: test
 test: all
-	$(CC) $(CFLAGS) test-audio.c $(LIBS) -Wl,-rpath,"$(FRAMEWORKS)" -o $(BUILD)/test-audio
+	$(CC) $(CFLAGS) test-audio.c audio.c $(LIBS) -Wl,-rpath,"$(FRAMEWORKS)" -o $(BUILD)/test-audio
 	$(BUILD)/test-audio "$(abspath $(BUNDLE))/Contents/MacOS/vitastream" "$(FRAMEWORKS)/libobs-opengl.dylib"

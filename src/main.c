@@ -111,7 +111,7 @@ static atomic_int stream;
 enum { STREAM_OBS = 2 };
 static atomic_int obs_draining;
 static atomic_int obs_timing_requested;
-static atomic_uint obs_next_mode;
+static atomic_uint obs_next_mode, obs_outputs;
 #endif
 static atomic_uint uvc_capture_frame;
 static atomic_uint uvc_capture_interval = 166666;
@@ -315,6 +315,7 @@ static void uvc_handle_video_abort(void)
 	LOG("uvc_handle_video_abort\n");
 #ifdef VITASTREAM_OBS_USB
 	obs_next_mode = 0;
+	obs_outputs = 0;
 #endif
 
 	if (atomic_exchange(&stream, 0)) {
@@ -360,6 +361,13 @@ static int uvc_udcd_process_request(int recipient, int arg, SceUdcdEP0DeviceRequ
 	if (arg < 0)
 		return -1;
 
+#ifdef VITASTREAM_OBS_USB
+	if ((req->bmRequestType == 0x80 && req->bRequest == 6 && (req->wValue >> 8) == 15) ||
+	    req->bmRequestType == 0xc0)
+		return vs_winusb_request(req->bmRequestType, req->bRequest, req->wValue,
+					 req->wIndex, req->wLength, usb_ep0_req_send);
+#endif
+
 	switch (req->bmRequestType) {
 	case USB_CTRLTYPE_DIR_DEVICE2HOST |
 	     USB_CTRLTYPE_TYPE_CLASS |
@@ -383,6 +391,21 @@ static int uvc_udcd_process_request(int recipient, int arg, SceUdcdEP0DeviceRequ
 			break;
 #ifdef VITASTREAM_OBS_USB
 		case VS_INTERFACE:
+			if (req->bRequest == VS_SET_OUTPUTS) {
+				if (req->bmRequestType != 0x21 || req->wIndex != VS_INTERFACE ||
+				    req->wLength || (req->wValue & ~VS_OUTPUT_MASK) ||
+				    stream != STREAM_OBS || obs_draining || uvc_usb_yielded)
+					return -1;
+				/* The USB callback must not touch the panel or wait on DMA. */
+				obs_outputs = req->wValue;
+				/* A failed readback start leaves native playback in
+				 * control. Retry on an explicit mute request only if
+				 * the host still owns the audio alternate. */
+				if ((req->wValue & VS_AUDIO_OFF) && uvc_audio_wanted && !uac_audio_is_active())
+					uvc_audio_control_dirty = 1;
+				ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+				break;
+			}
 			if (req->bmRequestType == 0x21 && req->bRequest == VS_SET_MODE &&
 			    req->wIndex == VS_INTERFACE && !req->wLength) {
 				if (!vs_wire_mode_valid(req->wValue) || stream == STREAM_OBS ||
@@ -457,6 +480,7 @@ static int uvc_udcd_change_setting(int interfaceNumber, int alternateSetting, in
 	}
 	if (interfaceNumber == VS_INTERFACE && !uvc_usb_yielded) {
 		unsigned mode = atomic_exchange(&obs_next_mode, 0);
+		obs_outputs = 0;
 		/* SceUdcd cancels the old alternate's requests before changeSetting.
 		 * Publish the new mode only after invalidating any old capture. */
 		if (alternateSetting == 1) {
@@ -464,6 +488,10 @@ static int uvc_udcd_change_setting(int interfaceNumber, int alternateSetting, in
 				uvc_video_cancel();
 			obs_timing_requested = !!(mode & VS_OVERDRIVE);
 			obs_draining = 0;
+			/* OBS opens audio first. Reconcile an earlier failed start
+			 * once on opening video, before the first frame. */
+			if (uvc_audio_wanted && !uac_audio_is_active())
+				uvc_audio_control_dirty = 1;
 			uvc_capture_frame = 1 + (mode & VS_SIZE_MASK);
 			/* The existing pacing accumulator works in vblanks. */
 			uvc_capture_interval = (mode & VS_HALF) ? FPS_TO_INTERVAL(30) : FPS_TO_INTERVAL(60);
@@ -1130,6 +1158,11 @@ static int send_frame(unsigned int epoch)
 		stamp.vblank = (uint16_t)ksceDisplayGetVcountInternal(head);
 		if (vs_panel_active())
 			stamp.vblank |= VS_TIMING_60;
+		/* Report what the panel worker and the PCM relay have applied. */
+		if (vitastream_screen_blanked())
+			stamp.vblank |= VS_SCREEN_OFF << VS_OUTPUT_SHIFT;
+		if (uac_audio_is_active() && uac_audio_local_muted())
+			stamp.vblank |= VS_AUDIO_OFF << VS_OUTPUT_SHIFT;
 		stamp.sample_us = (uint32_t)ksceKernelGetSystemTimeWide();
 	}
 #endif
@@ -1349,6 +1382,9 @@ static int uvc_thread(SceSize args, void *argp)
 		}
 		if (uvc_usb_yielded) {
 			static int last_handoff_error;
+#ifdef VITASTREAM_OBS_USB
+			uac_audio_set_local_mute(0);
+#endif
 			int handoff_ret = uvc_complete_usb_handoff();
 			if (handoff_ret < 0 && handoff_ret != last_handoff_error)
 				diagnostic_record("USB handoff worker error", handoff_ret);
@@ -1417,7 +1453,14 @@ static int uvc_thread(SceSize args, void *argp)
 			if (nosleep_ret < 0 && nosleep_ret != last_nosleep_error)
 				diagnostic_record("automatic suspend policy error", nosleep_ret);
 			last_nosleep_error = nosleep_ret;
-			int screen_ret = vitastream_screen_update(active);
+			int blank = 0;
+#ifdef VITASTREAM_OBS_USB
+			unsigned outputs = stream == STREAM_OBS && video_progress &&
+				!obs_draining && !uvc_usb_yielded ? atomic_load(&obs_outputs) : 0;
+			blank = outputs & VS_SCREEN_OFF;
+			uac_audio_set_local_mute(outputs & VS_AUDIO_OFF);
+#endif
+			int screen_ret = vitastream_screen_update(active, blank);
 			if (screen_ret < 0 && screen_ret != last_screen_error)
 				diagnostic_record("local display policy error", screen_ret);
 			last_screen_error = screen_ret;
@@ -1425,6 +1468,7 @@ static int uvc_thread(SceSize args, void *argp)
 	}
 
 #ifdef VITASTREAM_OBS_USB
+	uac_audio_set_local_mute(0);
 	vs_panel_update(0);
 #endif
 	ksceDisplayUnregisterVblankStartCallback(display_vblank_cb_uid);
@@ -1522,6 +1566,31 @@ int uvc_stop(void)
 static SceUID g_udcd_config_hook_uid = -1;
 static tai_hook_ref_t g_udcd_config_hook_ref;
 
+#ifdef VITASTREAM_OBS_USB
+int module_get_offset(SceUID pid, SceUID modid, int segment_index, size_t offset, uintptr_t *address);
+static SceUID g_dispatch_uid = -1;
+static tai_hook_ref_t g_dispatch_ref;
+static uintptr_t g_udcd_bus2;
+
+/* SceUdcd sends string 0xee exclusively to MTP and would interpret the
+ * OS property index (5) as an interface number. Route just these queries
+ * through its device vendor path. The native dispatcher still owns the
+ * spinlock handoff and EP0 queue. Leave every other USB owner untouched. */
+static int vs_dispatch_control(void *intr, int bus)
+{
+	if (bus != 2 || *(SceUdcdDriver **)g_udcd_bus2 != &uvc_udcd_driver)
+		return TAI_CONTINUE(int, g_dispatch_ref, intr, bus);
+	SceUdcdEP0DeviceRequest *req = (void *)(g_udcd_bus2 + FIRMWARE_UDCD_SETUP_OFFSET);
+	unsigned char type = req->bmRequestType;
+	if (!vs_ms_legacy_query(type, req->bRequest, req->wValue, req->wIndex))
+		return TAI_CONTINUE(int, g_dispatch_ref, intr, bus);
+	req->bmRequestType = 0xc0;
+	int ret = TAI_CONTINUE(int, g_dispatch_ref, intr, bus);
+	req->bmRequestType = type;
+	return ret;
+}
+#endif
+
 static int uvc_serialize_config_hook(const SceUdcdConfigDescriptor *config_descriptor, void *desc_data)
 {
 	int ret;
@@ -1570,6 +1639,16 @@ int module_start(SceSize argc, const void *args)
 	diagnostic_record("install USB configuration hook", g_udcd_config_hook_uid);
 	if (g_udcd_config_hook_uid < 0)
 		return SCE_KERNEL_START_FAILED;
+
+#ifdef VITASTREAM_OBS_USB
+	ret = module_get_offset(KERNEL_PID, udcd_modid, 1, FIRMWARE_UDCD_BUS2_OFFSET, &g_udcd_bus2);
+	if (ret < 0 || !g_udcd_bus2)
+		goto err_return;
+	g_dispatch_uid = taiHookFunctionOffsetForKernel(KERNEL_PID, &g_dispatch_ref,
+		udcd_modid, 0, FIRMWARE_UDCD_DISPATCH_OFFSET, 1, vs_dispatch_control);
+	if (g_dispatch_uid < 0)
+		goto err_return;
+#endif
 
 #ifdef DEBUG
 	log_reset();
@@ -1645,6 +1724,12 @@ err_delete_event_flag:
 err_destroy_thread:
 	ksceKernelDeleteThread(uvc_thread_id);
 err_return:
+#ifdef VITASTREAM_OBS_USB
+	if (g_dispatch_uid >= 0) {
+		taiHookReleaseForKernel(g_dispatch_uid, g_dispatch_ref);
+		g_dispatch_uid = -1;
+	}
+#endif
 	taiHookReleaseForKernel(g_udcd_config_hook_uid, g_udcd_config_hook_ref);
 	g_udcd_config_hook_uid = -1;
 	return SCE_KERNEL_START_FAILED;
@@ -1695,6 +1780,12 @@ int module_stop(SceSize argc, const void *args)
 	ksceKernelDeleteEventFlag(uvc_event_flag_id);
 	ksceKernelDeleteThread(uvc_thread_id);
 
+#ifdef VITASTREAM_OBS_USB
+	if (g_dispatch_uid >= 0) {
+		taiHookReleaseForKernel(g_dispatch_uid, g_dispatch_ref);
+		g_dispatch_uid = -1;
+	}
+#endif
 	if (g_udcd_config_hook_uid >= 0) {
 		taiHookReleaseForKernel(g_udcd_config_hook_uid,
 			g_udcd_config_hook_ref);

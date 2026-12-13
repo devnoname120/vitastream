@@ -106,7 +106,7 @@ int check(int module, uint32_t nid, const unsigned char *text,
 ''')
     library = directory / 'selectors.so'
     subprocess.run(['cc', '-shared', '-fPIC', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-I', str(REPO / 'include'), str(source), '-o', str(library)], check=True)
+                    '-DVITASTREAM_OBS_USB', '-I', str(REPO / 'include'), str(source), '-o', str(library)], check=True)
     dll = ctypes.CDLL(str(library))
     dll.check.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p,
                           ctypes.c_size_t, ctypes.c_size_t]

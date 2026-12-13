@@ -10,6 +10,12 @@
 #define VS_SUBCLASS 0x56
 #define VS_PROTOCOL 3
 #define VS_SET_MODE 0x55
+/* Optional, live control on the active OBS alternate only. */
+#define VS_SET_OUTPUTS 0x56
+#define VS_SCREEN_OFF 1u
+#define VS_AUDIO_OFF 2u
+#define VS_OUTPUT_MASK (VS_SCREEN_OFF | VS_AUDIO_OFF)
+#define VS_OUTPUT_SHIFT 17u
 #define VS_DRAIN 0x53
 #define VS_REQUEST_60 0x54
 /* Only the low 16 bits carry the hardware vcount. */

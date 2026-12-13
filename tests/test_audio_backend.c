@@ -35,6 +35,7 @@ static struct {
 	int fail_wait, fail_validate, fail_lookup, fail_mode, fail_rate, fail_channels;
 	int fail_read, fail_drain, fail_disable, stop_after_read;
 	int speakers_on, fail_relay_start, fail_relay_write, fail_relay_stop;
+	int toggle_mute;
 	int relay_starts, relay_writes, relay_stops, relay_pending;
 	int native_i2s_transfers;
 	int route_reset_read, route_reset_period, route_reset_mode, route_reset_other_mode;
@@ -173,6 +174,15 @@ static int mock_monitor_read(int path, void *pcm, int frames)
 	assert(pcm == memory.capture[0] || pcm == memory.capture[1]);
 	assert(pcm != mock.pending);
 	mock.read_calls++;
+	if (mock.toggle_mute) {
+		if (mock.read_calls == 5) {
+			assert(!uac_audio_local_muted() && mock.relay_writes == 1);
+			uac_audio_set_local_mute(1);
+		} else if (mock.read_calls == 7) {
+			assert(uac_audio_local_muted() && mock.relay_writes == 1);
+			uac_audio_set_local_mute(0);
+		}
+	}
 	if (mock.read_calls == mock.route_reset_read ||
 	    (mock.route_reset_period && !(mock.read_calls % mock.route_reset_period))) {
 		firmware_data[AUDIO_SRCMIX1_MODE_OFFSET] = (unsigned char)mock.route_reset_mode;
@@ -218,6 +228,7 @@ static void reset(void)
 	g_audio_monitor_set_path_mode = NULL; g_audio_monitor_set_sample_rate = NULL;
 	g_audio_monitor_set_channel_mode = NULL; g_audio_monitor_read = NULL;
 	g_audio_relay_enabled = 0;
+	uac_audio_set_local_mute(0);
 	g_audio_native_data = 0;
 	if (g_route_initialized) assert(ksceKernelFinalizeFastMutex(&g_route_mutex) == 0);
 	static int state_initialized;
@@ -304,6 +315,16 @@ int main(void)
 	assert(uac_audio_start() == -75 && !mock.relay_starts && !g_audio_relay_enabled);
 	reset(); mock.speakers_on = 1;
 	assert(uac_audio_start() == 0 && !mock.relay_starts && g_audio_relay_enabled);
+	/* USB receives all four blocks. Mute suppresses only local blocks
+	 * two and three, with no monitor or relay restart. */
+	reset(); mock.speakers_on = mock.toggle_mute = 1; mock.stop_after_read = 8;
+	assert(uac_audio_start() == 0 && audio_capture_run(8) == 0);
+	assert(mock.pushed == 4 && mock.relay_writes == 2);
+	assert(mock.relay_starts == 1 && mock.relay_stops == 1 && !uac_audio_local_muted());
+	reset(); mock.speakers_on = 1; mock.stop_after_read = 6;
+	uac_audio_set_local_mute(1);
+	assert(uac_audio_start() == 0 && audio_capture_run(8) == 0);
+	assert(mock.pushed == 2 && !mock.relay_writes);
 	/* Capture may stop at any point in the asynchronous startup handoff.
 	 * Never write I2S while Sony still has old local transfers queued. */
 	for (int stop_read = 2; stop_read <= 5; stop_read++) {

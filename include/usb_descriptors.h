@@ -2,7 +2,7 @@
 #include "uac.h"
 
 #ifdef VITASTREAM_OBS_USB
-#include "obs_usb.h"
+#include "obs_winusb.h"
 /* SceUdcd assigns odd IN slots in driver order. The interrupt stream
  * needs the larger FIFO on slot 1. Audio stays on 3, UVC moves to 5.
  * The class-specific VS header is copied verbatim, unlike endpoint
@@ -14,6 +14,8 @@
 #define VIDEO_ENDPOINT_INDEX 1
 #define VIDEO_ENDPOINT_ADDRESS 0x81
 #define OBS_DESCRIPTOR_BYTES 0
+#define VS_BCD_USB 0x0200
+#define VS_BCD_DEVICE 0x0100
 #endif
 
 /*
@@ -358,14 +360,14 @@ static
 struct SceUdcdDeviceDescriptor devdesc_hi = {
 	USB_DT_DEVICE_SIZE,
 	USB_DT_DEVICE,
-	0x200,				/* bcdUSB */
+	VS_BCD_USB,			/* bcdUSB */
 	USB_DEVICE_CLASS_MISCELLANEOUS,	/* bDeviceClass (Miscellaneous Device Class)*/
 	0x02,				/* bDeviceSubClass (Common Class) */
 	0x01,				/* bDeviceProtocol (Interface Association Descriptor) */
 	64,				/* bMaxPacketSize0 */
 	0,				/* idProduct */
 	0,				/* idVendor */
-	0x100,				/* bcdDevice */
+	VS_BCD_DEVICE,			/* bcdDevice */
 	0,				/* iManufacturer */
 	2,				/* iProduct */
 	3,				/* iSerialNumber */
@@ -549,14 +551,14 @@ static
 struct SceUdcdDeviceDescriptor devdesc_full = {
 	USB_DT_DEVICE_SIZE,
 	USB_DT_DEVICE,
-	0x200,				/* bcdUSB (should be 0x110 but the PSVita freezes otherwise) */
+	VS_BCD_USB,			/* bcdUSB */
 	USB_DEVICE_CLASS_MISCELLANEOUS,	/* bDeviceClass (Miscellaneous Device Class)*/
 	0x02,				/* bDeviceSubClass (Common Class) */
 	0x01,				/* bDeviceProtocol (Interface Association Descriptor) */
 	0x40,				/* bMaxPacketSize0 */
 	0,				/* idProduct */
 	0,				/* idVendor */
-	0x100,				/* bcdDevice */
+	VS_BCD_DEVICE,			/* bcdDevice */
 	0,				/* iManufacturer */
 	2,				/* iProduct */
 	3,				/* iSerialNumber */

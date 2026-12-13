@@ -4,6 +4,7 @@
 #include "video.h"
 #include "panel_timing.h"
 #include "../obs/assemble.h"
+#include "obs_winusb.h"
 
 static SceUdcdEndpoint webcam, interrupt, bulk;
 static SceUdcdDeviceRequest *queued[2];
@@ -135,8 +136,53 @@ static void test_panel_cadence(void)
 	}
 }
 
+static const uint8_t *response;
+static int reply(const void *data, unsigned length)
+{
+	response = data;
+	return (int)length;
+}
+
+static void test_winusb(void)
+{
+	/* Windows reads the BOS header before requesting all capabilities. */
+	assert(vs_winusb_request(0x80, 6, 0x0f00, 0, 5, reply) == 5);
+	assert(response[0] == 5 && response[1] == 15 && response[2] == 33 && response[4] == 1);
+	assert(vs_winusb_request(0x80, 6, 0x0f00, 0, 255, reply) == 33);
+	assert(response[5] == 28 && response[6] == 16 && response[7] == 5);
+	assert(response[29] == 178 && response[30] == 0 && response[32] == 0);
+	unsigned code = response[31];
+	assert(vs_winusb_request(0xc0, code, 0, 7, 10, reply) == 10);
+	assert(vs_winusb_request(0xc0, code, 0, 7, 65535, reply) == 178);
+	assert(response[8] == 178 && response[16] == 168 && response[24] == 160);
+	assert(response[22] == 4 && response[22] == VS_INTERFACE);
+	assert(!memcmp(response + 30, "WINUSB\0", 8));
+	assert(response[46] == 132 && response[50] == 7 && response[52] == 42);
+	assert(!memcmp(response + 54, u"DeviceInterfaceGUIDs", 42));
+	assert(response[96] == 80 && response[98] == '{' && response[172] == '}');
+	assert(!memcmp(response + 174, "\0\0\0", 4));
+	assert(vs_winusb_request(0x80, 6, 0x0f01, 0, 5, reply) < 0);
+	assert(vs_ms_legacy_query(0x80, 6, 0x03ee, 0));
+	assert(!vs_ms_legacy_query(0x80, 6, 0x0301, 0));
+	assert(vs_ms_legacy_query(0xc1, code, 4, 5));
+	assert(!vs_ms_legacy_query(0xc1, code, 2, 5));
+	assert(vs_winusb_request(0xc0, 6, 0x03ee, 0, 255, reply) == 18);
+	assert(!memcmp(response + 2, u"MSFT100", 14) && response[16] == code);
+	assert(vs_winusb_request(0xc0, code, 0, 4, 16, reply) == 16);
+	assert(vs_winusb_request(0xc0, code, 0, 4, 255, reply) == 40);
+	assert(response[8] == 1 && response[16] == 4 && !memcmp(response + 18, "WINUSB", 6));
+	assert(vs_winusb_request(0xc0, code, 4, 5, 255, reply) == 146);
+	assert(response[10] == 136 && response[14] == 7 && response[62] == 80);
+	assert(!memcmp(response + 66, VS_INTERFACE_GUID, 80));
+	assert(vs_winusb_request(0xc0, code, 2, 5, 255, reply) < 0);
+	assert(vs_winusb_request(0xc1, code, 0, 7, 16, reply) < 0);
+	assert(vs_winusb_request(0xc0, code, 1, 7, 16, reply) < 0);
+	assert(vs_winusb_request(0xc0, code, 0, 7, 0, reply) < 0);
+}
+
 int main(void)
 {
+	test_winusb();
 	test_panel_cadence();
 	struct vs_receiver sink = {.frame = received};
 	assert(uvc_video_init(&webcam) == 0);

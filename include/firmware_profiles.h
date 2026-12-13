@@ -11,6 +11,17 @@ enum FirmwareModule {
 };
 
 #define FIRMWARE_UDCD_CONFIG_OFFSET 0x128Cu
+#ifdef VITASTREAM_OBS_USB
+#define FIRMWARE_UDCD_DISPATCH_OFFSET 0x1588u
+#define FIRMWARE_UDCD_BUS2_OFFSET (2u * 0x60cu)
+#define FIRMWARE_UDCD_SETUP_OFFSET 0x544u
+/* udcdDispatchControlRequest uses a relocated bus array address between
+ * the prologue and this stride, setup offset and request type check. */
+static const unsigned char g_udcd_dispatch_context[] = {
+	0x40,0xF2,0x0C,0x61,0x01,0xFB,0x02,0x33,0x01,0x46,0x93,0xF8,0x44,0x45,
+	0x04,0xF0,0x60,0x04,0x20,0x2C,0x11,0xD0,0x40,0x2C,0x0F,0xD0
+};
+#endif
 #define FIRMWARE_AUDIO_DATA_SIZE 0xBD24u
 
 /* External 3.60, 3.61, 3.63, 3.65, 3.67, 3.68, 3.69, 3.70,
@@ -135,6 +146,11 @@ static inline int firmware_module_matches(enum FirmwareModule module,
 	    text_size < required_text || data_size < required_data)
 		return 0;
 	if (module == FIRMWARE_UDCD) {
+#ifdef VITASTREAM_OBS_USB
+		if (!firmware_context_matches(text, text_size, FIRMWARE_UDCD_DISPATCH_OFFSET + 12,
+					      g_udcd_dispatch_context, sizeof(g_udcd_dispatch_context)))
+			return 0;
+#endif
 		return firmware_context_matches(text, text_size,
 			FIRMWARE_UDCD_CONFIG_OFFSET, g_udcd_config_context,
 			sizeof(g_udcd_config_context));

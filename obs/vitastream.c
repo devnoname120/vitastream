@@ -16,7 +16,9 @@ struct capture {
 	pthread_t worker;
 	atomic_bool shutdown;
 	atomic_bool visible;
-	atomic_uint requested;
+	atomic_uint requested, outputs;
+	unsigned last_request, last_report;
+	uint64_t confirm_by;
 	unsigned session, wire, pending_scans;
 	video_scaler_t *scaler;
 	uint8_t *scaled;
@@ -32,6 +34,18 @@ static bool running(void *context)
 	struct capture *c = context;
 	return !atomic_load(&c->shutdown) && atomic_load(&c->visible) &&
 		c->session == atomic_load(&c->requested);
+}
+
+static unsigned local_outputs(void *context)
+{
+	struct capture *c = context;
+	return atomic_load(&c->outputs);
+}
+
+static unsigned output_settings(obs_data_t *settings)
+{
+	return (obs_data_get_bool(settings, "screen_off") ? VS_SCREEN_OFF : 0) |
+	       (obs_data_get_bool(settings, "audio_off") ? VS_AUDIO_OFF : 0);
 }
 
 static struct video_scale_info format(unsigned size)
@@ -56,7 +70,7 @@ static bool configure(void *context, unsigned wire_mode)
 	if (input == output)
 		return true;
 
-	/* Upscale 720p on the Mac. Older consoles also need host downscaling. */
+	/* Upscale 720p on the host. Older consoles also need host downscaling. */
 	if (video_scaler_create(&c->scaler, &dst, &src, VIDEO_SCALE_BICUBIC) != VIDEO_SCALER_SUCCESS)
 		return false;
 	c->scaled = bmalloc(vs_image_bytes(output));
@@ -83,6 +97,22 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 {
 	struct capture *c = context;
 	uint64_t now = os_gettime_ns();
+	unsigned wanted = local_outputs(c);
+	unsigned report = (stamp->vblank >> VS_OUTPUT_SHIFT) & VS_OUTPUT_MASK;
+	if (!c->frames || wanted != c->last_request) {
+		c->last_request = wanted;
+		c->confirm_by = now + 1000000000ULL;
+	}
+	if ((!c->frames && report) || (c->frames && c->last_report != report))
+		blog(LOG_INFO, "[VitaStream] Local display %s, local audio %s",
+		     report & VS_SCREEN_OFF ? "blanked" : "normal",
+		     report & VS_AUDIO_OFF ? "muted" : "normal");
+	c->last_report = report;
+	if (c->confirm_by && now >= c->confirm_by) {
+		if ((wanted & report) != wanted)
+			blog(LOG_WARNING, "[VitaStream] Local output setting unconfirmed. Check the Vita plugin and USB audio input.");
+		c->confirm_by = 0;
+	}
 	bool at_60 = (stamp->vblank & VS_TIMING_60) != 0;
 	if ((c->session & VS_OVERDRIVE) && (!c->frames || ((stamp->vblank ^ c->last.vblank) & VS_TIMING_60))) {
 		if (at_60)
@@ -139,7 +169,7 @@ static void receive_frame(void *context, const struct vs_stamp *stamp, const uin
 	output(c, pixels, c->origin + c->elapsed);
 }
 
-static void service_audio(void *context)
+static void service_audio(void *context, struct libusb_device *device)
 {
 	struct capture *c = context;
 	if (c->audio) {
@@ -149,11 +179,15 @@ static void service_audio(void *context)
 			c->audio_origin = c->origin;
 		/* Trim preroll only once per audio session. A change in video
 		 * format must not discard PCM recorded during renegotiation. */
-		if (c->audio_origin)
-			vs_audio_pump(c->audio, c->source, c->epoch, c->audio_origin);
+		if (c->audio_origin && !vs_audio_pump(c->audio, c->source, c->epoch, c->audio_origin)) {
+			blog(LOG_WARNING, "[VitaStream] Lost USB audio input, retrying");
+			vs_audio_stop(c->audio);
+			c->audio = NULL;
+			c->retry_audio = os_gettime_ns() + 1000000000ULL;
+		}
 	} else if (os_gettime_ns() >= c->retry_audio) {
 		c->audio_origin = 0;
-		c->audio = vs_audio_start();
+		c->audio = vs_audio_start(device);
 		if (c->audio) {
 			if (!c->retry_audio)
 				vs_audio_prime(c->audio, running, c);
@@ -170,9 +204,13 @@ static void *worker(void *context)
 	struct capture *c = context;
 	struct vs_receiver receiver = {
 		.context = c, .running = running, .frame = receive_frame, .service = service_audio,
-		.configure = configure
+		.configure = configure, .outputs = local_outputs
 	};
+#ifdef __APPLE__
 	pthread_setname_np("VitaStream USB");
+#else
+	pthread_setname_np(pthread_self(), "VitaStream USB");
+#endif
 	int previous = 0;
 	while (!atomic_load(&c->shutdown)) {
 		c->session = atomic_load(&c->requested);
@@ -187,7 +225,7 @@ static void *worker(void *context)
 		c->elapsed = 0;
 		c->retry_audio = 0;
 		int rc = vs_receive(&receiver);
-		/* A mode change restarts only the video pipes. Keep the same HAL
+		/* A mode change restarts only the video pipes. Keep the same audio
 		 * device open while the source remains visible. */
 		if (rc || !atomic_load(&c->visible)) {
 			vs_audio_stop(c->audio);
@@ -230,6 +268,8 @@ static void defaults(obs_data_t *settings)
 {
 	obs_data_set_default_int(settings, "resolution", VS_NATIVE);
 	obs_data_set_default_int(settings, "fps", 5994);
+	obs_data_set_default_bool(settings, "screen_off", false);
+	obs_data_set_default_bool(settings, "audio_off", false);
 }
 
 static unsigned read_settings(obs_data_t *settings)
@@ -294,6 +334,14 @@ static obs_properties_t *properties(void *context)
 	obs_property_set_long_description(fps,
 		"60 and 30 FPS use 60 Hz panel overdrive. 59.94 and 29.97 FPS use stock timing. "
 		"Match the output rate in OBS Settings → Video. Changing modes restarts capture.");
+	obs_property_t *screen = obs_properties_add_bool(props, "screen_off",
+		"Turn off Vita screen while capturing");
+	obs_property_set_long_description(screen,
+		"Blank the Vita panel while this source is visible. OBS video stays active.");
+	obs_property_t *audio = obs_properties_add_bool(props, "audio_off",
+		"Mute Vita speakers and headphones while capturing");
+	obs_property_set_long_description(audio,
+		"Mute local playback while this source captures USB audio. OBS sound stays active.");
 	return props;
 }
 
@@ -307,6 +355,7 @@ static void *create(obs_data_t *settings, obs_source_t *source)
 	c->epoch = os_gettime_ns();
 	atomic_init(&c->shutdown, false);
 	atomic_init(&c->visible, false);
+	atomic_init(&c->outputs, output_settings(settings));
 	atomic_init(&c->requested, read_settings(settings));
 	c->frame.format = VIDEO_FORMAT_NV12;
 	/* Match the full-range JPEG coefficients used in frame_convert_to_nv12. */
@@ -360,6 +409,7 @@ static void save(void *context, obs_data_t *settings)
 static void update(void *context, obs_data_t *settings)
 {
 	struct capture *c = context;
+	atomic_store(&c->outputs, output_settings(settings));
 	atomic_store(&c->requested, read_settings(settings));
 }
 

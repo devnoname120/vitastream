@@ -92,6 +92,7 @@ static AudioMonitorSetChannelModeFn g_audio_monitor_set_channel_mode;
 static AudioMonitorReadFn g_audio_monitor_read;
 static uintptr_t g_audio_native_data;
 static int g_audio_relay_enabled;
+static SceInt32 g_local_mute_requested, g_local_muted;
 static SceInt32 g_audio_start_calls, g_audio_start_result;
 static SceInt32 g_audio_capture_phase, g_audio_relay_result;
 #ifdef DIAGNOSTIC
@@ -101,6 +102,16 @@ static SceInt32 g_audio_ring_underruns;
 
 #define AUDIO_SRCMIX0_MODE_OFFSET 0xB9BCu
 #define AUDIO_SRCMIX1_MODE_OFFSET 0xBB28u
+
+void uac_audio_set_local_mute(int mute)
+{
+	ksceKernelAtomicSet32(&g_local_mute_requested, !!mute);
+}
+
+int uac_audio_local_muted(void)
+{
+	return ksceKernelAtomicGetAndAdd32(&g_local_muted, 0);
+}
 
 static int audio_validate_monitor_available(int recovering)
 {
@@ -696,7 +707,12 @@ restart_capture:
 				audio_measure_pcm(g_audio_memory->capture[current], AUDIO_CAPTURE_FRAMES);
 				audio_ring_push(g_audio_memory->capture[current],
 						AUDIO_CAPTURE_FRAMES);
-				if (g_audio_relay_enabled) {
+				/* The USB ring always receives the original mix. Skip only
+				 * the local I2S write, keeping the relay ready to resume. */
+				int muted = !g_audio_relay_enabled ||
+					ksceKernelAtomicGetAndAdd32(&g_local_mute_requested, 0);
+				ksceKernelAtomicSet32(&g_local_muted, muted);
+				if (!muted) {
 					ret = audio_relay_write(g_audio_memory->capture[current],
 						sizeof(g_audio_memory->capture[current]));
 					if (ret < 0) {
@@ -756,6 +772,7 @@ capture_read_failed:
 	audio_signal_failure();
 
 stop_capture:
+	ksceKernelAtomicSet32(&g_local_muted, 0);
 	/* Do not restore Sony's normal I2S writer until our writer is fenced. */
 	ret = audio_relay_stop();
 	if (ret < 0) {

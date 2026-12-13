@@ -1,0 +1,2 @@
+# Allow the local desktop user to open VitaStream's USB device through libusb.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="054c", ATTR{idProduct}=="1337", TAG+="uaccess"

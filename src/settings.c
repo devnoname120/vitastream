@@ -27,6 +27,9 @@ static int panel_owned;
 static int saved_brightness;
 static int panel_is_oled;
 static int panel_on_requested;
+static int obs_blanked;
+static int (*request_display_on)(void);
+static uint64_t next_display_tick;
 
 static int resolve_panel(const char *module, uint32_t library,
 	const uint32_t nids[4], struct panel_api *api)
@@ -57,6 +60,11 @@ static int resolve_active_panel(void)
 		return -1;
 	panel = has_oled ? oled : lcd;
 	panel_is_oled = has_oled;
+	/* Resolve the kernel counterpart of scePowerRequestDisplayOn lazily.
+	 * ScePower may not yet be present when the plugin is loaded. */
+	uintptr_t wake = 0;
+	if (module_get_export_func(KERNEL_PID, "ScePower", 0x1590166F, 0x3EA75C88, &wake) >= 0)
+		request_display_on = (int (*)(void))wake;
 	return 0;
 }
 
@@ -137,6 +145,19 @@ int vitastream_nosleep_update(int active)
 	return power_tick_result;
 }
 
+/* The automatic suspend tick does not reset the display idle timers.
+ * Keep the OS from expiring a panel we temporarily blanked ourselves. */
+static void refresh_display_timer(void)
+{
+	if (obs_blanked && config.nosleep_on) {
+		uint64_t now = ksceKernelGetSystemTimeWide();
+		if (now >= next_display_tick) {
+			ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_DIMMING);
+			next_display_tick = now + 1000000;
+		}
+	}
+}
+
 int vitastream_screen_restore(void)
 {
 	int ret;
@@ -161,33 +182,59 @@ int vitastream_screen_restore(void)
 	}
 	if (ret < 0)
 		return ret;
+	/* Power management tracks display state separately from the panel
+	 * driver. Only wake a display that was lit when OBS blanked it. */
+	if (obs_blanked && request_display_on) {
+		ret = request_display_on();
+		if (ret < 0)
+			return ret;
+	}
+	if (panel.brightness() <= 0)
+		return -1;
 	panel_owned = 0;
 	panel_on_requested = 0;
+	obs_blanked = 0;
+	next_display_tick = 0;
 	diagnostic_record("restore local display", 0);
 	return 0;
 }
 
-int vitastream_screen_update(int active)
+int vitastream_screen_blanked(void)
+{
+	return panel_resolved && panel.brightness() == 0;
+}
+
+int vitastream_screen_update(int active, int blank)
 {
 	int ret;
-	if (!active || config.screen_on)
+	if (!active || (config.screen_on && !blank))
 		return vitastream_screen_restore();
-	if (panel_owned)
-		return 0;
+	if (panel_owned) {
+		refresh_display_timer();
+		if (!obs_blanked)
+			return 0;
+		/* Resetting an expired dim timer can restore the user's level on
+		 * a later vblank. Remember that level if we need to blank again. */
+	}
 	if (!panel_resolved) {
 		ret = resolve_active_panel();
 		if (ret < 0)
 			return ret;
 		panel_resolved = 1;
 	}
-	saved_brightness = panel.brightness();
-	if (saved_brightness < 0)
-		return saved_brightness;
+	int brightness = panel.brightness();
+	/* An already-dark panel belongs to the system. Saving zero would
+	 * call the driver's off sequence again during restoration. */
+	if (brightness <= 0)
+		return brightness;
 	ret = panel.off();
 	if (ret < 0)
 		return ret;
+	saved_brightness = brightness;
 	panel_owned = 1;
 	panel_on_requested = 0;
+	obs_blanked = blank && config.screen_on;
+	refresh_display_timer();
 	diagnostic_record("disable local display for capture", 0);
 	return 0;
 }

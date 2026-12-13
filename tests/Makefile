@@ -8,7 +8,7 @@ BUILD_DIR ?= .build
 
 test: $(BUILD_DIR)/usb-descriptors $(BUILD_DIR)/obs-usb
 
-$(BUILD_DIR)/obs-usb: test_obs_usb.c ../src/video.c ../include/video.h ../include/panel_timing.h ../include/obs_usb.h ../obs/assemble.h ../obs/receiver.h | $(BUILD_DIR)
+$(BUILD_DIR)/obs-usb: test_obs_usb.c ../src/video.c ../include/video.h ../include/panel_timing.h ../include/obs_usb.h ../include/obs_winusb.h ../obs/assemble.h ../obs/receiver.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include -DUVC_FRAMEBUFFER_COUNT=1 -DVITASTREAM_OBS_USB test_obs_usb.c ../src/video.c -o $@
 
 $(BUILD_DIR)/usb-descriptors.inc: ../src/main.c extract_capture.py | $(BUILD_DIR)
@@ -91,7 +91,7 @@ $(BUILD_DIR)/startup: test_startup.c ../include/firmware_profiles.h $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SANITIZERS) -Wno-unused-parameter -Istubs -I../include -I$(BUILD_DIR) test_startup.c -o $@
 
 $(BUILD_DIR)/firmware: test_firmware.c ../src/firmware.c ../include/firmware.h ../include/firmware_profiles.h $(wildcard stubs/*.h stubs/psp2kern/*.h stubs/psp2kern/kernel/*.h) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include test_firmware.c ../src/firmware.c -o $@
+	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include -DVITASTREAM_OBS_USB test_firmware.c ../src/firmware.c -o $@
 
 $(BUILD_DIR):
 	mkdir -p $@

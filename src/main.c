@@ -158,6 +158,8 @@ static int usb_ep0_enqueue_recv_for_req(const SceUdcdEP0DeviceRequest *ep0_req)
 {
 	static SceUdcdDeviceRequest req;
 
+	if (ep0_req->wLength > sizeof(pending_recv.buffer))
+		return -1; /* (the host decides wLength: never receive past the buffer) */
 	pending_recv.ep0_req = *ep0_req;
 
 	req = (SceUdcdDeviceRequest){

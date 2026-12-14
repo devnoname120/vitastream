@@ -7,7 +7,8 @@ LIBS	= -lSceSysmemForDriver_stub -lSceThreadmgrForDriver_stub \
 	-lSceDmacmgrForDriver_stub \
 	-lSceDisplayForDriver_stub -lSceIftuForDriver_stub \
 	-ltaihenForKernel_stub -ltaihenModuleUtils_stub \
-	-lSceSysclibForDriver_stub -lSceIofilemgrForDriver_stub
+	-lSceSysclibForDriver_stub -lSceIofilemgrForDriver_stub \
+	-lSceProcEventForDriver_stub
 
 ifeq ($(DEBUG), 1)
 	OBJS	+= debug/log.o debug/draw.o debug/console.o debug/font_data.o

@@ -4,6 +4,7 @@
 #include <psp2kern/kernel/sysmem.h>
 #include <psp2kern/kernel/sysroot.h>
 #include <psp2kern/kernel/sysmem/uid_guid.h>
+#include <psp2kern/kernel/proc_event.h>
 #include <psp2kern/kernel/cpu.h>
 #include <psp2kern/udcd.h>
 #include <psp2kern/display.h>
@@ -916,7 +917,68 @@ static inline unsigned int display_pixelformat_bpp(unsigned int fmt)
 	}
 }
 
+/*
+ * A game that closes while its framebuffer is pinned for a conversion takes
+ * the system down (seen as a reboot when one game is closed to start
+ * another while the PC is watching). The process event handler marks the
+ * process that is going away, so no new conversion pins it, and waits a
+ * little for one that is under way. No lock: the handler runs in the
+ * closing process's teardown, which must never wait on the capture thread.
+ * Each side publishes its own mark before reading the other's.
+ */
+static atomic_int g_closing_pid = -1;
+static atomic_int g_converting_pid = -1;
+static SceUID g_proc_event_uid = -1;
+
+static int capture_process_going(SceUID pid)
+{
+	atomic_store(&g_closing_pid, pid);
+	for (int i = 0; i < 50 && atomic_load(&g_converting_pid) == pid; i++)
+		ksceKernelDelayThread(1000);
+	return 0;
+}
+
+static int proc_event_create(SceUID pid, SceProcEventInvokeParam2 *a2, int a3)
+{ (void)pid; (void)a2; (void)a3; return 0; }
+static int proc_event_exit(SceUID pid, SceProcEventInvokeParam1 *a2, int a3)
+{ (void)a2; (void)a3; return capture_process_going(pid); }
+static int proc_event_kill(SceUID pid, SceProcEventInvokeParam1 *a2, int a3)
+{ (void)a2; (void)a3; return capture_process_going(pid); }
+static int proc_event_stop(SceUID pid, int type, SceProcEventInvokeParam1 *a3, int a4)
+{ (void)pid; (void)type; (void)a3; (void)a4; return 0; }
+static int proc_event_start(SceUID pid, int type, SceProcEventInvokeParam1 *a3, int a4)
+{ (void)pid; (void)type; (void)a3; (void)a4; return 0; }
+static int proc_event_switch(int id, int type, SceProcEventInvokeParam2 *a3, int a4)
+{ (void)id; (void)type; (void)a3; (void)a4; return 0; }
+
+static const SceProcEventHandler g_proc_events = {
+	.size = sizeof(SceProcEventHandler),
+	.create = proc_event_create,
+	.exit = proc_event_exit,
+	.kill = proc_event_kill,
+	.stop = proc_event_stop,
+	.start = proc_event_start,
+	.switch_process = proc_event_switch,
+};
+
+static int frame_convert_pinned(uintptr_t dst_paddr, const SceDisplayFrameBufInfo *fb_info,
+	int dst_width, int dst_height);
+
 static int frame_convert_to_nv12(uintptr_t dst_paddr, const SceDisplayFrameBufInfo *fb_info,
+	int dst_width, int dst_height)
+{
+	int ret;
+
+	atomic_store(&g_converting_pid, fb_info->pid);
+	if (atomic_load(&g_closing_pid) == fb_info->pid)
+		ret = SCE_UDCD_ERROR_INVALID_ARGUMENT; /* (closing: never pin it again) */
+	else
+		ret = frame_convert_pinned(dst_paddr, fb_info, dst_width, dst_height);
+	atomic_store(&g_converting_pid, -1);
+	return ret;
+}
+
+static int frame_convert_pinned(uintptr_t dst_paddr, const SceDisplayFrameBufInfo *fb_info,
 					int dst_width, int dst_height)
 {
 	uintptr_t src_paddr = fb_info->paddr;
@@ -1725,6 +1787,8 @@ int module_start(SceSize argc, const void *args)
 		goto err_unregister;
 	}
 
+	g_proc_event_uid = ksceKernelRegisterProcEventHandler("vitastream_capture", &g_proc_events, 0);
+	diagnostic_record("register process events", g_proc_event_uid);
 	diagnostic_record("module_start success", 0);
 	return SCE_KERNEL_START_SUCCESS;
 
@@ -1765,6 +1829,10 @@ int module_stop(SceSize argc, const void *args)
 
 	uvc_thread_run = 0;
 	uvc_handle_video_abort();
+	if (g_proc_event_uid >= 0) {
+		ksceKernelUnregisterProcEventHandler(g_proc_event_uid);
+		g_proc_event_uid = -1;
+	}
 
 	ksceKernelSetEventFlag(uvc_event_flag_id, 1);
 	if (ksceKernelWaitThreadEnd(uvc_thread_id, NULL, NULL) < 0)

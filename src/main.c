@@ -940,21 +940,52 @@ release_process:
 typedef int (*DisplayGetScanlineFn)(int head);
 static DisplayGetScanlineFn g_display_get_scanline;
 
+static int capture_fb_valid(const SceDisplayFrameBufInfo *fb_info)
+{
+	return fb_info->paddr && fb_info->framebuf.base &&
+		fb_info->framebuf.width > 0 && fb_info->framebuf.height > 0;
+}
+
+/*
+ * The display has two framebuffer slots: index 0 is the foreground
+ * application, index 1 the system (LiveArea, lock screen, dialogs).
+ * Index 0 keeps returning the application's last frame after the system
+ * takes over the screen, so follow the slot whose vblank count is still
+ * advancing: the application while it is displayed, otherwise the system.
+ */
 static int capture_query_framebuffer(int head, SceDisplayFrameBufInfo *fb_info)
 {
-	int ret;
+	static unsigned int last_vblank[2];
+	static int app_stalled;
+	SceDisplayFrameBufInfo info[2];
+	int ok[2], i;
 
-	memset(fb_info, 0, sizeof(*fb_info));
-	fb_info->size = sizeof(*fb_info);
-	ret = ksceDisplayGetProcFrameBufInternal(-1, head, 0, fb_info);
-	if (ret < 0 || !fb_info->paddr) {
-		memset(fb_info, 0, sizeof(*fb_info));
-		fb_info->size = sizeof(*fb_info);
-		ret = ksceDisplayGetProcFrameBufInternal(-1, head, 1, fb_info);
+	for (i = 0; i < 2; i++) {
+		memset(&info[i], 0, sizeof(info[i]));
+		info[i].size = sizeof(info[i]);
+		ok[i] = ksceDisplayGetProcFrameBufInternal(-1, head, i, &info[i]) >= 0 &&
+			capture_fb_valid(&info[i]);
 	}
-	if (ret < 0)
-		return ret;
-	return fb_info->paddr ? 0 : SCE_UDCD_ERROR_INVALID_ARGUMENT;
+
+	if (ok[0] && ok[1]) {
+		/* Several captures can fall in one vblank: the application only
+		 * counts as hidden while it stands still and the system advances. */
+		if (info[0].vblankcount != last_vblank[0])
+			app_stalled = 0;
+		else if (info[1].vblankcount != last_vblank[1])
+			app_stalled++;
+	} else {
+		app_stalled = 0;
+	}
+	last_vblank[0] = ok[0] ? info[0].vblankcount : 0;
+	last_vblank[1] = ok[1] ? info[1].vblankcount : 0;
+
+	/* About a quarter of a second without the application on screen. */
+	i = ok[0] && (!ok[1] || app_stalled < 15) ? 0 : 1;
+	if (!ok[i])
+		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+	*fb_info = info[i];
+	return 0;
 }
 
 static int capture_is_compat_surface(const SceDisplayFrameBufInfo *fb_info)

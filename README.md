@@ -158,16 +158,15 @@ requests to the two endpoints. Nothing happens on the port otherwise.
 
 ### Video pipeline
 
-The current source build keeps one owned kernel conversion buffer and, with
-`lowmemory=off` (the default), borrows idle SceCamera backing for a second
-buffer. The worker can convert the next frame while USB transmits the previous
+With `lowmemory=off` (the default), the current source build converts into two
+buffers inside idle SceCamera backing and allocates nothing of its own. The worker can convert the next frame while USB transmits the previous
 one; only one USB video request is queued at a time. A buffer is not reused or
 returned until its DMA completes, including after cancellation. No additional
 framebuffer is allocated from the game's or shared PhyCont budgets.
 
-`lowmemory=on` uses only the first buffer and skips camera borrowing and its
-hooks. Unknown camera layouts or unavailable backing also retain one-buffer
-capture. The borrowing backend accepts the matching retail 3.60 and 3.65
+`lowmemory=on` uses one buffer from the kernel partition instead and skips camera
+borrowing and its hooks. Unknown camera layouts or unavailable backing also get
+that one-buffer capture. The borrowing backend accepts the matching retail 3.60 and 3.65
 Camera/Sysmem pairs. Any camera app or game can reclaim its memory;
 capture falls back to one buffer and retries once per second after the driver
 becomes idle. See the [camera buffering notes](docs/video-camera-borrow.md) for
@@ -179,10 +178,9 @@ For one frame per display refresh via the webcam, select **896x504 at 60 FPS**, 
 consecutive numbered frames with USB audio active in a 125-second test.
 See the [capture test and limits](docs/video-camera-borrow.md#retail-365-capture-test).
 
-Native 960x544 needs 1 MiB of physical kernel backing for its first buffer.
-A 1280x720 selection needs 2 MiB, which did not fit in the
-measured kernel pool; borrowing the second buffer does not fix the first
-allocation. All advertised video modes and USB audio are retained.
+Without the camera backing, native 960x544 needs 1 MiB of the kernel partition.
+Games leave little of it: with a few other plugins loaded it can run out, and
+then no application starts until a reboot (C1-2569-2). All advertised video modes and USB audio are retained.
 
 The published version 2.3 downloads use a single kernel buffer. Camera-backed
 buffering is newer source work. To build the current normal and diagnostic
@@ -250,9 +248,9 @@ nosleep=on
   than a software mixer or resampler. The retail 3.60 speaker path has been
   tested; wider hardware and firmware validation remains experimental.
   `speakers=off` retains the existing USB-only audio path.
-- `lowmemory=on` uses one video buffer and disables camera-memory borrowing.
-  `lowmemory=off` enables the optional second buffer, with automatic fallback
-  and recovery when another app uses the camera. `1` and `0` are also accepted
+- `lowmemory=on` uses one video buffer in kernel memory and disables
+  camera-memory borrowing. `lowmemory=off` keeps two buffers in the camera's idle
+  memory, which leaves more for games, with automatic fallback and recovery when another app uses the camera. `1` and `0` are also accepted
   for this option.
 - `nosleep=on` prevents automatic suspend while USB video and/or audio capture
   is active. It refreshes the automatic-suspend timer at most once per second.

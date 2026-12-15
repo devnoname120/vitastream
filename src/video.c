@@ -58,6 +58,15 @@ static int prepared;
 static unsigned int pending_slot;
 #ifdef UVC_VIDEO_CAMERA_BORROW
 static uint64_t camera_retry_at;
+static int camera_leased;
+
+static void camera_lease_end(void)
+{
+	if (camera_leased) {
+		video_camera_release();
+		camera_leased = 0;
+	}
+}
 #endif
 
 void uvc_video_set_wake_event(SceUID event)
@@ -75,7 +84,7 @@ void uvc_video_finish_frame(void)
 #ifdef UVC_VIDEO_CAMERA_BORROW
 	/* Also runs after conversion errors and all pre-submit early returns. */
 	if (!(pending && slots[pending_slot].borrowed))
-		video_camera_release();
+		camera_lease_end();
 #endif
 	prepared = 0;
 }
@@ -96,6 +105,9 @@ int uvc_video_init(SceUdcdEndpoint *endpoint)
 		return completion_event;
 
 	video_endpoint = endpoint;
+#ifdef UVC_VIDEO_CAMERA_BORROW
+	camera_retry_at = 0;
+#endif
 	return 0;
 }
 
@@ -122,8 +134,10 @@ int uvc_video_wait(void)
 
 	pending = 0;
 #ifdef UVC_VIDEO_CAMERA_BORROW
-	if (slots[pending_slot].borrowed)
-		video_camera_release();
+	/* The frame converted during this transfer may live in the same loan. */
+	if (slots[pending_slot].borrowed &&
+	    !(prepared && slots[next_buffer].borrowed))
+		camera_lease_end();
 #endif
 #ifdef VITASTREAM_OBS_USB
 	if (completion_mask == 3 && interrupt_request.returnCode < 0)
@@ -164,9 +178,6 @@ int uvc_video_release(void)
 	uvc_video_finish_frame();
 
 	allocated_size = buffer_count = next_buffer = 0;
-#ifdef UVC_VIDEO_CAMERA_BORROW
-	camera_retry_at = 0;
-#endif
 	prepared = 0;
 	for (unsigned int i = 0; i < UVC_FRAMEBUFFER_COUNT; i++) {
 		ret = free_slot(i);
@@ -176,26 +187,17 @@ int uvc_video_release(void)
 	return error;
 }
 
+static unsigned int slot_size(unsigned int frame_size)
+{
+	return (offsetof(struct uvc_frame, data) + frame_size + 4095u) & ~4095u;
+}
+
 static int allocate_slot(unsigned int slot, unsigned int frame_size)
 {
 	SceKernelAllocMemBlockKernelOpt opt;
-	unsigned int size = (offsetof(struct uvc_frame, data) + frame_size + 4095u) & ~4095u;
+	unsigned int size = slot_size(frame_size);
 	int ret;
 
-#ifdef UVC_VIDEO_CAMERA_BORROW
-	if (slot) {
-		if (vitastream_settings_lowmemory_on())
-			return -1;
-		ret = video_camera_acquire(size, &slots[slot].buffer);
-		if (ret < 0) {
-			camera_retry_at = ksceKernelGetSystemTimeWide() + 1000000;
-			return ret;
-		}
-		slots[slot].borrowed = 1;
-		video_camera_release();
-		return 0;
-	}
-#endif
 	memset(&opt, 0, sizeof(opt));
 	opt.size = sizeof(opt);
 	opt.attr = SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_PHYCONT |
@@ -226,17 +228,114 @@ static int allocate_slot(unsigned int slot, unsigned int frame_size)
 }
 
 #ifdef UVC_VIDEO_CAMERA_BORROW
-static int camera_fallback(void)
+/* Every frame lives in Camera's idle backing whenever it can be borrowed. An
+ * owned buffer comes out of the kernel partition, which games leave nearly
+ * empty: once it runs out no other process can start and the system falls. */
+static int camera_lease_begin(unsigned int size, struct uvc_video_buffer *base)
 {
-	int ret = uvc_video_wait();
-	if (pending)
+	int ret;
+
+	if (vitastream_settings_lowmemory_on() ||
+	    ksceKernelGetSystemTimeWide() < camera_retry_at)
+		return -1;
+	ret = video_camera_acquire(size * UVC_FRAMEBUFFER_COUNT, base);
+	if (ret < 0) {
+		camera_retry_at = ksceKernelGetSystemTimeWide() + 1000000;
 		return ret;
-	video_camera_release();
-	free_slot(1);
-	buffer_count = 1;
-	next_buffer = 0;
-	camera_retry_at = ksceKernelGetSystemTimeWide() + 1000000;
-	diagnostic_record("video camera fallback buffers", 1);
+	}
+	camera_leased = 1;
+	return 0;
+}
+
+static void camera_use(unsigned int size, const struct uvc_video_buffer *base)
+{
+	for (unsigned int i = 0; i < UVC_FRAMEBUFFER_COUNT; i++) {
+		slots[i].borrowed = 1;
+		slots[i].buffer.frame = (void *)((unsigned char *)base->frame + i * size);
+		slots[i].buffer.data_paddr = base->data_paddr + i * size;
+	}
+	buffer_count = UVC_FRAMEBUFFER_COUNT;
+}
+
+static int prepare_buffers(unsigned int frame_size)
+{
+	struct uvc_video_buffer base;
+	unsigned int size = slot_size(frame_size);
+	int ret;
+
+	if (buffer_count && allocated_size == frame_size) {
+		if (slots[0].borrowed) {
+			if (camera_leased && !video_camera_revoked())
+				return 0;
+			/* Between loans nothing is queued: the previous transfer
+			 * owned the loan until it completed. */
+			if (!camera_leased && camera_lease_begin(size, &base) == 0) {
+				camera_use(size, &base);
+				return 0;
+			}
+			camera_retry_at = ksceKernelGetSystemTimeWide() + 1000000;
+		} else {
+			if (camera_lease_begin(size, &base) < 0)
+				return 0;
+			/* Camera is idle again: give the kernel its memory back. */
+			ret = uvc_video_wait();
+			if (pending) {
+				camera_lease_end();
+				return ret;
+			}
+			ret = free_slot(0);
+			if (ret < 0) {
+				camera_lease_end();
+				return ret;
+			}
+			camera_use(size, &base);
+			next_buffer = 0;
+			diagnostic_record("video camera recovered buffers", (int)buffer_count);
+			return 0;
+		}
+	}
+
+	/* First frame, another resolution, or Camera took its memory back. */
+	ret = uvc_video_release();
+	if (ret < 0)
+		return ret;
+	if (camera_lease_begin(size, &base) == 0) {
+		camera_use(size, &base);
+	} else {
+		ret = allocate_slot(0, frame_size);
+		if (ret < 0)
+			return ret;
+		buffer_count = 1;
+	}
+	allocated_size = frame_size;
+	diagnostic_record("video buffers", (int)buffer_count);
+	return 0;
+}
+#else
+static int prepare_buffers(unsigned int frame_size)
+{
+	int ret;
+
+	if (buffer_count && allocated_size == frame_size)
+		return 0;
+	ret = uvc_video_release();
+	if (ret < 0)
+		return ret;
+
+	for (unsigned int i = 0; i < UVC_FRAMEBUFFER_COUNT; i++) {
+		ret = allocate_slot(i, frame_size);
+		if (ret < 0) {
+			if (i == 0 || slots[i].uid >= 0) {
+				buffer_count = 0;
+				return ret;
+			}
+			/* Preserve serial capture when a second allocation is unavailable. */
+			break;
+		}
+		buffer_count++;
+	}
+	allocated_size = frame_size;
+	diagnostic_record("video allocated buffers", (int)buffer_count);
 	return 0;
 }
 #endif
@@ -249,55 +348,9 @@ int uvc_video_prepare(unsigned int frame_size, struct uvc_video_buffer *buffer)
 		frame_size > MAX_UVC_VIDEO_FRAME_SIZE)
 		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
 
-	if (!buffer_count || allocated_size != frame_size) {
-		ret = uvc_video_release();
-		if (ret < 0)
-			return ret;
-
-		for (unsigned int i = 0; i < UVC_FRAMEBUFFER_COUNT; i++) {
-			ret = allocate_slot(i, frame_size);
-			if (ret < 0) {
-				if (i == 0 || slots[i].uid >= 0) {
-					buffer_count = 0;
-					return ret;
-				}
-				/* Preserve serial capture when a second allocation is unavailable. */
-				break;
-			}
-			buffer_count++;
-		}
-		allocated_size = frame_size;
-		diagnostic_record("video allocated buffers", (int)buffer_count);
-	}
-
-#ifdef UVC_VIDEO_CAMERA_BORROW
-	int acquired = 0;
-	unsigned int size = (offsetof(struct uvc_frame, data) + frame_size + 4095u) & ~4095u;
-	if (buffer_count == 2 && video_camera_revoked()) {
-		ret = camera_fallback();
-		if (ret < 0)
-			return ret;
-	}
-	if (buffer_count == 1 && !vitastream_settings_lowmemory_on() &&
-	    ksceKernelGetSystemTimeWide() >= camera_retry_at) {
-		camera_retry_at = ksceKernelGetSystemTimeWide() + 1000000;
-		if (video_camera_acquire(size, &slots[1].buffer) == 0) {
-			slots[1].borrowed = 1;
-			buffer_count = 2;
-			/* The owned first buffer may still be in USB. Convert into the
-			 * newly acquired second buffer while that request completes. */
-			next_buffer = 1;
-			acquired = 1;
-			diagnostic_record("video camera recovered buffers", 2);
-		}
-	}
-	if (buffer_count == 2 && next_buffer == 1 && !acquired &&
-	    video_camera_acquire(size, &slots[1].buffer) < 0) {
-		ret = camera_fallback();
-		if (ret < 0)
-			return ret;
-	}
-#endif
+	ret = prepare_buffers(frame_size);
+	if (ret < 0)
+		return ret;
 	if (buffer_count == 1) {
 		ret = uvc_video_wait();
 		if (ret < 0)

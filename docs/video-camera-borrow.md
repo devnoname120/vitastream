@@ -1,12 +1,12 @@
 # Camera DRAM video buffering
 
-Normal builds include this backend; `make DIAGNOSTIC=1` adds diagnostics. It keeps
-one owned kernel video buffer and borrows SceCamera's preallocated uncached
-DRAM for the optional second buffer. It does not allocate a second framebuffer
-from the game's or shared PhyCont budgets and performs no full-frame copy.
+Normal builds include this backend; `make DIAGNOSTIC=1` adds diagnostics. It
+borrows SceCamera's preallocated uncached DRAM for both video buffers and takes
+nothing from the kernel partition, the game's or the shared PhyCont budgets. It
+performs no full-frame copy.
 
-The `lowmemory=off` configuration default enables the second buffer.
-`lowmemory=on` retains only the first buffer and skips camera borrowing,
+This is the `lowmemory=off` configuration default. `lowmemory=on` uses one
+buffer allocated from the kernel partition and skips camera borrowing,
 recovery attempts and hook installation. Existing configuration files without
 this key use the default. Reboot after changing it. The published v2.3 binaries
 predate this backend.
@@ -38,15 +38,15 @@ mutex after DMA completion. Hooks do not unlock a mutex owned by another
 thread, and a timeout does not return ownership of an in-flight DMA buffer.
 The post-enqueue check closes cancellation versus submission races.
 
-After revocation, capture uses the retained first buffer and retries borrowing
-once per second. This covers any app or game using SceCamera, rather than just
+Both buffers share one loan, kept while either of them is converted into or
+queued to USB. After revocation, capture allocates one kernel buffer and retries
+borrowing once per second; that buffer is freed as soon as a new loan succeeds. This covers any app or game using SceCamera, rather than just
 the system Camera app. Pending native requests take priority over retries, and
 the native control mutex plus the complete idle-state checks must allow a new
 loan. A changed UID, camera free, or system event invalidates the backing
 validation cache, including when a recreated allocation reuses its UID. A
 revocation generation prevents a request arriving during validation from being
-lost when a new lease is published. Recovery keeps the original owned buffer
-and requires no USB restart or reboot.
+lost when a new lease is published. Recovery requires no USB restart or reboot.
 
 Resident camera hooks prevent live plugin unload; activate updates by reboot,
 as with the existing audio route guard. A permanently stalled cancellation cannot

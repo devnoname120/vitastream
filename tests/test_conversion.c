@@ -1,9 +1,28 @@
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef unsigned int SceSize;
+typedef int SceUID;
+typedef struct {int unused;} SceProcEventInvokeParam1, SceProcEventInvokeParam2;
+typedef struct {
+	SceSize size;
+	int (*create)(SceUID, SceProcEventInvokeParam2 *, int);
+	int (*exit)(SceUID, SceProcEventInvokeParam1 *, int);
+	int (*kill)(SceUID, SceProcEventInvokeParam1 *, int);
+	int (*stop)(SceUID, int, SceProcEventInvokeParam1 *, int);
+	int (*start)(SceUID, int, SceProcEventInvokeParam1 *, int);
+	int (*switch_process)(int, int, SceProcEventInvokeParam2 *, int);
+} SceProcEventHandler;
+static int ksceKernelDelayThread(unsigned int microseconds) {(void)microseconds; return 0;}
+/* (as in video.h) */
+#define VIDEO_LIGHT_WIDTH 800
+#define VIDEO_LIGHT_HEIGHT 544
+#define VIDEO_LIGHT_FRAME_SIZE (VIDEO_LIGHT_WIDTH * VIDEO_LIGHT_HEIGHT * 3u / 2u)
+#define VIDEO_LIGHT_OUT_WIDTH 960
+#define VIDEO_LIGHT_OUT_HEIGHT 544
 #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 #define SCE_UDCD_ERROR_INVALID_ARGUMENT (-2)
 #define SCE_DISPLAY_PIXELFORMAT_A8B8G8R8 0
@@ -41,6 +60,8 @@ static struct {
 	int process_refs, range_refs, references, locks, unlocks, releases, translations, conversions;
 	int fail_ref, fail_lock, fail_translation, fail_conversion, replace_surface, scatter_surface;
 	SceSize size;
+	SceIftuFrameBuf out[2];
+	unsigned int step[2];
 } mock;
 static int ksceGUIDReferObject(int pid, void *object)
 {
@@ -86,6 +107,10 @@ static int ksceIftuCsc(SceIftuFrameBuf *dst, SceIftuPlaneState *src, SceIftuConv
 	assert(src->crop_right == src->fb.width - fb.framebuf.width);
 	assert(src->crop_bottom == src->fb.height - fb.framebuf.height);
 	assert(params->alpha == 255 && params->csc_control == 1);
+	if (mock.conversions < 2) {
+		mock.out[mock.conversions] = *dst;
+		mock.step[mock.conversions] = src->src_h;
+	}
 	mock.conversions++;
 	return mock.fail_conversion ? -74 : 0;
 }
@@ -137,6 +162,26 @@ int main(void)
 		assert(!mock.process_refs && !mock.range_refs);
 		assert(mock.conversions == (failure == 6));
 	}
-	puts("conversion: formats, padded geometry, source leases, replacement/exit and failure cleanup passed");
+	/* Light 960x544: half height first, its chroma right after the full luma;
+	 * the second pass rewrites the luma and parks its own chroma past the frame. */
+	reset();
+	assert(frame_convert_to_nv12(0x21000000, &fb, VIDEO_LIGHT_WIDTH, VIDEO_LIGHT_HEIGHT) == 0);
+	assert(mock.conversions == 2 && mock.references == 1 && mock.unlocks == 1 && mock.releases == 1);
+	assert(mock.out[0].width == 960 && mock.out[0].height == 272 && mock.step[0] == 2u << 16);
+	assert(mock.out[1].width == 960 && mock.out[1].height == 544 && mock.step[1] == 1u << 16);
+	assert(mock.out[0].paddr0 == 0x21000000 && mock.out[1].paddr0 == 0x21000000);
+	assert(mock.out[0].paddr1 == 0x21000000 + 960 * 544);
+	assert(mock.out[0].paddr1 + 960 * 136 == 0x21000000 + VIDEO_LIGHT_FRAME_SIZE);
+	assert(mock.out[1].paddr1 == 0x21000000 + VIDEO_LIGHT_FRAME_SIZE);
+	reset(); mock.fail_conversion = 1;
+	assert(frame_convert_to_nv12(0x21000000, &fb, VIDEO_LIGHT_WIDTH, VIDEO_LIGHT_HEIGHT) < 0);
+	assert(mock.conversions == 1 && !mock.process_refs && !mock.range_refs);
+
+	/* A process that is closing is never pinned again. */
+	reset(); proc_event_exit(fb.pid, NULL, 0); rejected();
+	reset(); fb.pid = 124;
+	assert(frame_convert_to_nv12(0x21000000, &fb, 960, 544) == 0);
+	assert(g_proc_events.size == sizeof(g_proc_events));
+	puts("conversion: formats, light 960x544, closing process, padded geometry, source leases, replacement/exit and failure cleanup passed");
 	return 0;
 }

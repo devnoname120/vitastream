@@ -388,7 +388,7 @@ static void test_synchronous_completion_and_header(void)
 static void test_size_and_alignment(void)
 {
 	static const unsigned int dimensions[][2] = {
-		{960, 544}, {896, 504}, {864, 488}, {480, 272}, {1280, 720}
+		{960, 544}, {896, 504}, {864, 488}, {480, 272}, {1280, 720}, {800, 544}
 	};
 	struct uvc_video_buffer buffer;
 	setup();
@@ -400,7 +400,8 @@ static void test_size_and_alignment(void)
 		unsigned int size = dimensions[i][0] * dimensions[i][1] * 3u / 2u;
 		assert(uvc_video_prepare(size, &buffer) == 0);
 		assert(((uintptr_t)buffer.frame->data & 15) == 0);
-		assert(mock.memory[0].size == ((size + 16u + 4095u) & ~4095u));
+		unsigned int scratch = size == VIDEO_LIGHT_FRAME_SIZE ? VIDEO_LIGHT_SCRATCH_SIZE : 0;
+		assert(mock.memory[0].size == ((size + scratch + 16u + 4095u) & ~4095u));
 		fill(&buffer, size, 11);
 		assert(uvc_video_submit(i & 1) == 0);
 	}
@@ -440,15 +441,17 @@ struct mock_frame_descriptor {
 	unsigned short wWidth, wHeight;
 };
 static struct {
-	struct mock_frame_descriptor frames_uncompressed_nv12[5];
+	struct mock_frame_descriptor frames_uncompressed_nv12[6];
 } video_streaming_descriptors = {
-	{{960, 544}, {896, 504}, {864, 488}, {480, 272}, {1280, 720}}
+	{{960, 544}, {896, 504}, {864, 488}, {480, 272}, {1280, 720}, {800, 544}}
 };
 static atomic_uint uvc_capture_frame, uvc_pacing_epoch;
 static atomic_int uvc_thread_run, stream, uvc_usb_yielded;
 
 typedef struct {
 	SceSize size;
+	SceUID pid;
+	unsigned int vblankcount;
 	uintptr_t paddr;
 	struct {
 		void *base;
@@ -461,7 +464,9 @@ static struct {
 	unsigned int width, height, pitch;
 	int queries, conversions, resolver_calls, scanline_reads, delays;
 	int first_error, first_empty, all_error, all_empty, convert_error, resolver_error;
-	int action, scanline_index, scanline_count;
+	int system_shown; /* the application's slot stands still */
+	unsigned int vblank;
+	int converted_slot, action, scanline_index, scanline_count;
 	int scanlines[16];
 	void (*on_delay)(void);
 } capture;
@@ -517,6 +522,12 @@ static int ksceDisplayGetProcFrameBufInternal(SceUID pid, int head, int index,
 	capture.queries++;
 	if (capture.all_error || (!index && capture.first_error))
 		return MOCK_ERROR;
+	/* Both slots are read each time; only the visible one advances. */
+	if (!index)
+		capture.vblank++;
+	info->vblankcount = !index && capture.system_shown ? 1 : capture.vblank;
+	info->pid = index;
+	info->framebuf.base = info;
 	info->paddr = capture.all_empty || (!index && capture.first_empty) ? 0 : capture.source;
 	info->framebuf.width = capture.width;
 	info->framebuf.height = capture.height;
@@ -533,6 +544,7 @@ static int frame_convert_to_nv12(uintptr_t dst, const SceDisplayFrameBufInfo *in
 	};
 	assert(info->paddr == capture.source);
 	capture.converted_source = info->paddr;
+	capture.converted_slot = info->pid;
 	capture.conversions++;
 	if (capture.convert_error)
 		return MOCK_ERROR;
@@ -580,19 +592,33 @@ static void test_capture_source_lookup(void)
 		capture.first_error = fallback == 1;
 		capture.first_empty = fallback == 2;
 		assert(send_frame(uvc_pacing_epoch) == 0);
-		assert(capture.queries == (fallback ? 2 : 1));
+		assert(capture.queries == 2 && capture.converted_slot == !!fallback);
 		assert(capture.conversions == 1 && mock.sends == 1);
 		teardown();
 	}
 	setup_capture();
 	capture.all_error = 1;
-	assert(send_frame(uvc_pacing_epoch) == MOCK_ERROR);
+	assert(send_frame(uvc_pacing_epoch) < 0);
 	assert(capture.queries == 2 && capture.conversions == 0);
 	teardown();
 	setup_capture();
 	capture.all_empty = 1;
 	assert(send_frame(uvc_pacing_epoch) < 0);
 	assert(capture.queries == 2 && capture.conversions == 0);
+	teardown();
+}
+
+/* LiveArea over a running application: follow the slot that still advances. */
+static void test_capture_follows_visible_slot(void)
+{
+	setup_capture();
+	assert(send_frame(uvc_pacing_epoch) == 0 && capture.converted_slot == 0);
+	capture.system_shown = 1;
+	for (int i = 0; i < 20; i++)
+		assert(send_frame(uvc_pacing_epoch) == 0);
+	assert(capture.converted_slot == 1);
+	capture.system_shown = 0;
+	assert(send_frame(uvc_pacing_epoch) == 0 && capture.converted_slot == 0);
 	teardown();
 }
 
@@ -606,7 +632,7 @@ static void test_capture_prime(void)
 	uvc_video_cancel();
 	uvc_pacing_epoch++;
 	capture_prime();
-	assert(!mock.queued && mock.sends == 1 && capture.queries == 1);
+	assert(!mock.queued && mock.sends == 1 && capture.queries == 2);
 	assert(send_frame(uvc_pacing_epoch) == 0 && mock.sends == 2);
 	teardown();
 }
@@ -616,7 +642,7 @@ static void test_capture_invalid_modes(void)
 	setup_capture();
 	uvc_capture_frame = 0;
 	assert(send_frame(uvc_pacing_epoch) < 0);
-	uvc_capture_frame = 6;
+	uvc_capture_frame = 7;
 	assert(send_frame(uvc_pacing_epoch) < 0);
 	assert(!mock.alloc_calls && !capture.queries && !mock.sends);
 	teardown();
@@ -659,7 +685,7 @@ static void test_capture_samples_source_after_buffer_wait(void)
 	uvc_capture_frame = 4;
 	mock.on_wait = advance_capture_source;
 	assert(send_frame(uvc_pacing_epoch) == 0);
-	assert(capture.queries == 2 && capture.conversions == 2);
+	assert(capture.queries == 4 && capture.conversions == 2);
 	assert(capture.source == 0x2000 && mock.sends == 2);
 	teardown();
 }
@@ -673,7 +699,7 @@ static void test_capture_compat_surface_phase(void)
 	capture.resolver_error = 1;
 	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(capture.resolver_calls == 1 && !capture.scanline_reads && !capture.delays);
-	assert(capture.queries == 1 && capture.conversions == 1);
+	assert(capture.queries == 2 && capture.conversions == 1);
 	teardown();
 
 	setup_capture();
@@ -686,7 +712,7 @@ static void test_capture_compat_surface_phase(void)
 	capture.on_delay = advance_capture_source;
 	assert(send_frame(uvc_pacing_epoch) == 0);
 	assert(capture.resolver_calls == 1 && capture.scanline_reads == 5);
-	assert(capture.delays == 4 && capture.queries == 2);
+	assert(capture.delays == 4 && capture.queries == 4);
 	assert(capture.converted_source == 0x2000 && capture.conversions == 1);
 	assert(mock.sends == 1);
 	teardown();
@@ -891,6 +917,7 @@ int main(void)
 	test_size_and_alignment();
 	test_resource_cleanup_failures();
 	test_capture_source_lookup();
+	test_capture_follows_visible_slot();
 	test_capture_prime();
 	test_capture_invalid_modes();
 	test_capture_state_changes_during_wait();
@@ -899,9 +926,9 @@ int main(void)
 	test_capture_compat_surface_phase();
 	test_capture_conversion_and_transfer_errors();
 #ifdef UVC_VIDEO_KERNEL_POOL
-	printf("video: 17 test groups passed (single buffer, kernel-pool comparison)\n");
+	printf("video: 18 test groups passed (single buffer, kernel-pool comparison)\n");
 #else
-	printf("video: 19 test groups passed (%d buffer configuration)\n", UVC_FRAMEBUFFER_COUNT);
+	printf("video: 20 test groups passed (%d buffer configuration)\n", UVC_FRAMEBUFFER_COUNT);
 #endif
 	return 0;
 }

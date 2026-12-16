@@ -6,6 +6,18 @@
 #include <psp2kern/udcd.h>
 
 #define MAX_UVC_VIDEO_FRAME_SIZE (1280u * 720u * 3u / 2u)
+
+/* Light 960x544: full luma, then CbCr with half the rows of NV12 (480x136
+ * pairs). 960x544 NV12 nearly fills USB 2.0, so each frame waits for the one
+ * before it; this is 17% smaller. UVC has no name for the layout: it is
+ * offered as the NV12 size with the same number of bytes, 800x544. */
+#define VIDEO_LIGHT_WIDTH 800
+#define VIDEO_LIGHT_HEIGHT 544
+#define VIDEO_LIGHT_FRAME_SIZE (VIDEO_LIGHT_WIDTH * VIDEO_LIGHT_HEIGHT * 3u / 2u)
+#define VIDEO_LIGHT_OUT_WIDTH 960
+#define VIDEO_LIGHT_OUT_HEIGHT 544
+/* Not sent: where the full-height conversion leaves its chroma. */
+#define VIDEO_LIGHT_SCRATCH_SIZE (VIDEO_LIGHT_OUT_WIDTH * VIDEO_LIGHT_OUT_HEIGHT / 2u)
 #define UVC_PAYLOAD_HEADER_SIZE 12
 #define UVC_FRAME_PADDING_SIZE (16 - UVC_PAYLOAD_HEADER_SIZE)
 #define UVC_PAYLOAD_SIZE(frame_size) (UVC_PAYLOAD_HEADER_SIZE + (frame_size))

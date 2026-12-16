@@ -1,5 +1,6 @@
 #include "uvc.h"
 #include "uac.h"
+#include "video.h"
 
 #ifdef VITASTREAM_OBS_USB
 #include "obs_winusb.h"
@@ -231,7 +232,7 @@ DECLARE_UVC_FRAME_UNCOMPRESSED(2);
 static struct __attribute__((packed)) {
 	struct UVC_INPUT_HEADER_DESCRIPTOR(1, 1) input_header_descriptor;
 	struct uvc_format_uncompressed format_uncompressed_nv12;
-	struct UVC_FRAME_UNCOMPRESSED(2) frames_uncompressed_nv12[5];
+	struct UVC_FRAME_UNCOMPRESSED(2) frames_uncompressed_nv12[6];
 	struct uvc_color_matching_descriptor format_uncompressed_nv12_color_matching;
 } video_streaming_descriptors = {
 	.input_header_descriptor = {
@@ -254,7 +255,7 @@ static struct __attribute__((packed)) {
 		.bDescriptorType		= USB_DT_CS_INTERFACE,
 		.bDescriptorSubType		= UVC_VS_FORMAT_UNCOMPRESSED,
 		.bFormatIndex			= FORMAT_INDEX_UNCOMPRESSED_NV12,
-		.bNumFrameDescriptors		= 5,
+		.bNumFrameDescriptors		= 6,
 		.guidFormat			= UVC_GUID_FORMAT_NV12,
 		.bBitsPerPixel			= 12,
 		.bDefaultFrameIndex		= 1,
@@ -338,6 +339,21 @@ static struct __attribute__((packed)) {
 			.dwDefaultFrameInterval		= FPS_TO_INTERVAL(30),
 			.bFrameIntervalType		= 2,
 			.dwFrameInterval		= {FPS_TO_INTERVAL(30), FPS_TO_INTERVAL(20)},
+		},
+		(struct UVC_FRAME_UNCOMPRESSED(2)){
+			.bLength			= UVC_DT_FRAME_UNCOMPRESSED_SIZE(2),
+			.bDescriptorType		= USB_DT_CS_INTERFACE,
+			.bDescriptorSubType		= UVC_VS_FRAME_UNCOMPRESSED,
+			.bFrameIndex			= 6,
+			.bmCapabilities			= 0,
+			.wWidth				= VIDEO_LIGHT_WIDTH,
+			.wHeight			= VIDEO_LIGHT_HEIGHT,
+			.dwMinBitRate			= FRAME_BITRATE(VIDEO_LIGHT_WIDTH, VIDEO_LIGHT_HEIGHT, 12, FPS_TO_INTERVAL(30)),
+			.dwMaxBitRate			= FRAME_BITRATE(VIDEO_LIGHT_WIDTH, VIDEO_LIGHT_HEIGHT, 12, FPS_TO_INTERVAL(60)),
+			.dwMaxVideoFrameBufferSize	= VIDEO_FRAME_SIZE_NV12(VIDEO_LIGHT_WIDTH, VIDEO_LIGHT_HEIGHT),
+			.dwDefaultFrameInterval		= FPS_TO_INTERVAL(60),
+			.bFrameIntervalType		= 2,
+			.dwFrameInterval		= {FPS_TO_INTERVAL(60), FPS_TO_INTERVAL(30)},
 		},
 	},
 	.format_uncompressed_nv12_color_matching = {
@@ -610,7 +626,7 @@ struct SceUdcdInterfaceSettings settings_hi[] = {
 	 sizeof(audio_streaming_descriptors) +				\
 	 sizeof(audio_endpoint_descriptors))
 
-_Static_assert(UAC_CONFIG_DESCRIPTOR_LENGTH == 388 + SERIAL_IAD_BYTES,
+_Static_assert(UAC_CONFIG_DESCRIPTOR_LENGTH == 422 + SERIAL_IAD_BYTES,
 	"unexpected source configuration descriptor length");
 
 /* Hi-Speed configuration descriptor */

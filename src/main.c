@@ -993,6 +993,12 @@ static int frame_convert_pinned(uintptr_t dst_paddr, const SceDisplayFrameBufInf
 	uint64_t source_size = (uint64_t)src_pitch * src_height_aligned * src_pixelfmt_bpp;
 	void *source_start, *source_end;
 	int ret, unlock_ret;
+	const int light = dst_width == VIDEO_LIGHT_WIDTH && dst_height == VIDEO_LIGHT_HEIGHT;
+
+	if (light) {
+		dst_width = VIDEO_LIGHT_OUT_WIDTH;
+		dst_height = VIDEO_LIGHT_OUT_HEIGHT;
+	}
 
 	if (!src_paddr || !fb_info->framebuf.base || fb_info->pid <= 0 ||
 	    !src_width || !src_height || src_width > UINT32_MAX - 15u ||
@@ -1087,6 +1093,17 @@ static int frame_convert_pinned(uintptr_t dst_paddr, const SceDisplayFrameBufInf
 	dst.paddr0 = dst_paddr;
 	dst.paddr1 = dst_paddr + dst_width * dst_height;
 
+	if (light) {
+		/* Half height first, for its chroma; its luma is then overwritten. */
+		src.src_h = ((uint64_t)src_height << 16) / (dst_height / 2);
+		dst.height = dst_height / 2;
+		ret = ksceIftuCsc(&dst, (SceIftuPlaneState *)&src, &params);
+		if (ret < 0)
+			goto unlock_source;
+		src.src_h = ((uint64_t)src_height << 16) / dst_height;
+		dst.height = dst_height;
+		dst.paddr1 = dst_paddr + VIDEO_LIGHT_FRAME_SIZE;
+	}
 	ret = ksceIftuCsc(&dst, (SceIftuPlaneState *)&src, &params);
 unlock_source:
 	unlock_ret = ksceKernelUnlockRangeProc(fb_info->pid,

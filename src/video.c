@@ -215,6 +215,8 @@ int uvc_video_release(void)
 
 static unsigned int slot_size(unsigned int frame_size)
 {
+	if (frame_size == VIDEO_LIGHT_FRAME_SIZE)
+		frame_size += VIDEO_LIGHT_SCRATCH_SIZE;
 	return (offsetof(struct uvc_frame, data) + frame_size + 4095u) & ~4095u;
 }
 

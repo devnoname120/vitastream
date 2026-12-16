@@ -116,6 +116,10 @@ The standard webcam offers these modes.
 * 864x488 @ 30 FPS and 60 FPS
 * 480x272 @ 30 FPS and 60 FPS
 * 1280x720 @ 30 FPS
+* 800x544 @ 30 FPS and 60 FPS: not a picture size, but the light form of 960x544
+  for programs that know it. The frame holds the full 960x544 luma followed by
+  CbCr with half the rows of NV12 (480x136 pairs). It is 17% smaller, so frames
+  do not wait for one another on USB 2.0: about 10 ms less delay at full sharpness.
 
 ## Download and installation
 

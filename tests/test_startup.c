@@ -18,6 +18,13 @@ static SceUID g_udcd_config_hook_uid, uvc_thread_id, uvc_event_flag_id;
 static int g_udcd_config_hook_ref, uvc_udcd_driver, uvc_driver_registered, uvc_thread_run;
 static SceUdcdEndpoint endpoints[3];
 static int result(int stage) { return fail_at == stage ? -77 : 0; }
+static SceUID g_proc_event_uid;
+static const int g_proc_events;
+static SceUID ksceKernelRegisterProcEventHandler(const char *name, const void *handler, SceSize size)
+{
+	assert(name && handler == &g_proc_events && !size);
+	return 23;
+}
 static void diagnostic_reset(void) {}
 static void diagnostic_record(const char *stage, int value) {(void)stage; (void)value;}
 static int firmware_prepare(SceUID *id)

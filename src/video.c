@@ -56,6 +56,8 @@ static unsigned int next_buffer;
 static int pending;
 static int prepared;
 static unsigned int pending_slot;
+/* The last wait ran out: the host stopped reading with a transfer queued. */
+static int stalled;
 #ifdef UVC_VIDEO_CAMERA_BORROW
 static uint64_t camera_retry_at;
 static int camera_leased;
@@ -111,28 +113,52 @@ int uvc_video_init(SceUdcdEndpoint *endpoint)
 	return 0;
 }
 
+static int wait_completion(SceUInt32 timeout)
+{
+#ifdef VITASTREAM_OBS_USB
+	/* Wait for both DMA readers before returning either buffer to IFTU.
+	 * A failed second enqueue leaves just the first reader to drain. */
+	return ksceKernelWaitEventFlagCB(completion_event, completion_mask,
+		SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
+#else
+	return ksceKernelWaitEventFlagCB(completion_event, 1,
+		SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
+#endif
+}
+
 int uvc_video_wait(void)
 {
-	int ret;
-	SceUInt32 timeout = 1000000;
+	int ret = -1;
 
 	if (!pending)
 		return 0;
 
-#ifdef VITASTREAM_OBS_USB
-	/* Wait for both DMA readers before returning either buffer to IFTU.
-	 * A failed second enqueue leaves just the first reader to drain. */
-	ret = ksceKernelWaitEventFlagCB(completion_event, completion_mask,
-		SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
-#else
-	ret = ksceKernelWaitEventFlagCB(completion_event, 1,
-		SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
-#endif
-	/* A timeout does not return ownership of the request or its DMA buffer. */
-	if (ret < 0)
-		return ret;
+#ifdef UVC_VIDEO_CAMERA_BORROW
+	/* Windows can stop reading without telling us, and SceUdcd then refuses
+	 * to cancel the queued transfer. Keeping Camera's mutex for it would
+	 * fail every later application launch, so the loan ends here as soon as
+	 * Camera asks or the wait runs out. USB only reads this memory: the
+	 * transfer left behind can at worst show the host one stale frame. */
+	if (camera_leased) {
+		for (unsigned int i = 0; i < 20 && ret < 0; i++) {
+			int revoked = video_camera_revoked();
 
-	pending = 0;
+			ret = wait_completion(50000);
+			if (ret < 0 && revoked)
+				break;
+		}
+		if (ret < 0)
+			camera_lease_end();
+	} else
+#endif
+		ret = wait_completion(1000000);
+	/* A timeout does not return ownership of the request or its DMA buffer. */
+	if (ret < 0) {
+		stalled = 1;
+		return ret;
+	}
+
+	pending = stalled = 0;
 #ifdef UVC_VIDEO_CAMERA_BORROW
 	/* The frame converted during this transfer may live in the same loan. */
 	if (slots[pending_slot].borrowed &&
@@ -348,6 +374,12 @@ int uvc_video_prepare(unsigned int frame_size, struct uvc_video_buffer *buffer)
 		frame_size > MAX_UVC_VIDEO_FRAME_SIZE)
 		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
 
+	/* Nobody is reading: borrow and convert nothing until they do. */
+	if (stalled) {
+		ret = uvc_video_wait();
+		if (pending)
+			return ret;
+	}
 	ret = prepare_buffers(frame_size);
 	if (ret < 0)
 		return ret;

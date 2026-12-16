@@ -155,11 +155,30 @@ int main(void)
 	}
 	end();
 
-	/* Host stall: timeout is not permission to return or reuse camera memory. */
+	/* The host stops reading and USB will not cancel: Camera gets its mutex
+	 * back after a second, and nothing is borrowed, allocated or queued again
+	 * until the transfer left behind completes. */
 	begin(1); queue_borrowed(); mock.auto_complete = mock.cancel_complete = 0;
-	request_camera(); assert(uvc_video_prepare(FRAME_SIZE, &b) == SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-	assert(camera.held && !mock.live_blocks);
-	assert(uvc_video_release() == SCE_KERNEL_ERROR_WAIT_TIMEOUT && camera.held);
+	int waits = mock.waits;
+	assert(uvc_video_wait() == SCE_KERNEL_ERROR_WAIT_TIMEOUT && !camera.held);
+	assert(mock.waits - waits == 20);
+	int acquisitions = camera.acquisitions;
+	for (int i = 0; i < 3; i++) {
+		camera.now += 2000000;
+		assert(uvc_video_prepare(FRAME_SIZE, &b) == SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+		uvc_video_finish_frame();
+	}
+	assert(uvc_video_release() == SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+	assert(mock.queued && camera.acquisitions == acquisitions && !mock.alloc_calls);
+	complete(0); camera.now += 2000000;
+	assert(uvc_video_prepare(FRAME_SIZE, &b) == 0 && camera.held && borrowed(&b));
+	end();
+
+	/* Camera asks during the stall: it does not wait out the second. */
+	begin(1); queue_borrowed(); mock.auto_complete = mock.cancel_complete = 0;
+	request_camera(); waits = mock.waits;
+	assert(uvc_video_prepare(FRAME_SIZE, &b) == SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+	assert(!camera.held && !mock.live_blocks && mock.waits - waits == 1);
 	complete(-3); assert(uvc_video_prepare(FRAME_SIZE, &b) == 0 && !camera.held);
 	assert(!borrowed(&b) && mock.live_blocks == 1); end();
 
@@ -184,6 +203,6 @@ int main(void)
 	fill(&b, FRAME_SIZE / 2, 8); mock.fail_send = 1;
 	assert(uvc_video_submit(1) == MOCK_ERROR); uvc_video_finish_frame();
 	assert(!camera.held && !mock.alloc_calls && uvc_video_prepare_unload() < 0); end();
-	puts("video camera: loan-only frames, repeated handoff, automatic recovery and cancellation passed");
+	puts("video camera: loan-only frames, repeated handoff, host stalls, automatic recovery and cancellation passed");
 	return 0;
 }

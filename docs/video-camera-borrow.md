@@ -35,7 +35,7 @@ request proceeds. The camera free import fences backing deletion, and its
 system-event callback fences suspend/resume notifications. Revocation cancels
 pending UVC transfers and wakes the capture thread, which returns the camera
 mutex after DMA completion. Hooks do not unlock a mutex owned by another
-thread, and a timeout does not return ownership of an in-flight DMA buffer.
+thread, and a timeout never lets capture write to an in-flight DMA buffer.
 The post-enqueue check closes cancellation versus submission races.
 
 Both buffers share one loan, kept while either of them is converted into or
@@ -49,9 +49,18 @@ revocation generation prevents a request arriving during validation from being
 lost when a new lease is published. Recovery requires no USB restart or reboot.
 
 Resident camera hooks prevent live plugin unload; activate updates by reboot,
-as with the existing audio route guard. A permanently stalled cancellation cannot
-safely permit freeing memory still owned by DMA; this remains a failure case
-to investigate on hardware, not a reason to release active backing.
+as with the existing audio route guard.
+
+A host can stop reading without a UVC stop: closing a Windows DirectShow graph
+sends neither CLEAR_FEATURE nor a new commit, so one transfer stays queued. On
+retail 3.65 `ksceUdcdReqCancelAll` then refuses it (0x80243006). The loan used to
+be kept for that transfer, and since launching an application locks the camera
+mutex, every later launch failed with C4-2331-9 until the host read again or
+the console rebooted. The loan now ends after one second without a completion,
+or within 50 ms when the camera asks for it, even with that transfer queued.
+Nothing is borrowed, allocated, converted or queued again until it completes.
+USB only reads this memory, so the transfer left behind cannot corrupt whoever
+uses the backing next; the host may receive one frame with stale contents.
 
 `make test` includes camera-buffer overlap, stalled-transfer retention,
 pre-submit and enqueue-race revocation, conversion failure, resolution change,

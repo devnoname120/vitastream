@@ -13,6 +13,8 @@ static int uvc_driver_registered;
 static SceUID uvc_thread_id = 20, uvc_event_flag_id = 21;
 static SceUID g_udcd_config_hook_uid = 22;
 static int g_udcd_config_hook_ref, uvc_udcd_driver;
+static SceUID g_proc_event_uid = 23;
+static int ksceKernelUnregisterProcEventHandler(SceUID id) {assert(id == 23); return 0;}
 enum { AUDIO_STOP, JOIN, SCREEN_RESTORE, VIDEO_RELEASE, UNREGISTER, VIDEO_TERM, AUDIO_TERM };
 static struct {
 	int fail_at, registered, unregisters, event_deleted, thread_deleted, hook_released;

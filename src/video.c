@@ -235,11 +235,20 @@ static int allocate_slot(unsigned int slot, unsigned int frame_size)
 	diagnostic_record("owned video allocation requested bytes", size);
 #endif
 	/* The optional issue #4 comparison uses one bounded kernel buffer so an
-	 * application can request the entire shared PhyCont pool. Neither policy
-	 * falls back to the other pool on failure. */
+	 * application can request the entire shared PhyCont pool. The comparison
+	 * builds never fall back to the other pool on failure. */
 	slots[slot].uid = ksceKernelAllocMemBlock("uvc_frame_buffer",
 #ifdef UVC_VIDEO_KERNEL_POOL
 		SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_ROOT_NC_RW, size, &opt);
+#ifdef UVC_VIDEO_CAMERA_BORROW
+	/* Every application that comes and goes leaves the kernel partition with
+	 * less to give: after a few of them it has no piece this large until the
+	 * next reboot, and the picture would never start. The shared PhyCont pool
+	 * is the last resort, and only until Camera's backing can be borrowed. */
+	if (slots[slot].uid < 0)
+		slots[slot].uid = ksceKernelAllocMemBlock("uvc_frame_buffer",
+			SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_ROOT_PHYCONT_NC_RW, size, &opt);
+#endif
 #else
 		SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_ROOT_PHYCONT_NC_RW, size, &opt);
 #endif

@@ -113,6 +113,24 @@ int main(void)
 	assert(uvc_video_prepare(FRAME_SIZE, &first) == 0 && first.frame == b.frame);
 	assert(mock.alloc_calls == 1 && !mock.contiguous_alloc_calls); end();
 
+	/* With no room left in the kernel partition the frame comes out of the
+	 * shared pool, and goes back as soon as Camera's backing is available. */
+	begin(0); mock.kernel_free = 4096;
+	assert(uvc_video_prepare(FRAME_SIZE, &first) == 0 && !borrowed(&first));
+	assert(mock.alloc_calls == 2 && mock.contiguous_alloc_calls == 1);
+	fill(&first, FRAME_SIZE, 5); assert(uvc_video_submit(0) == 0);
+	assert(uvc_video_prepare(FRAME_SIZE, &b) == 0 && b.frame == first.frame);
+	fill(&b, FRAME_SIZE, 6); assert(uvc_video_submit(1) == 0);
+	camera.available = 1; camera.now = 1000000;
+	assert(uvc_video_prepare(FRAME_SIZE, &b) == 0 && borrowed(&b));
+	assert(camera.held && !mock.live_blocks);
+	fill(&b, FRAME_SIZE, 7); assert(uvc_video_submit(0) == 0); end();
+
+	/* No room anywhere is still an error, with nothing left behind. */
+	begin(0); mock.kernel_free = mock.contiguous_free = 4096;
+	assert(uvc_video_prepare(FRAME_SIZE, &b) < 0);
+	assert(!mock.live_blocks && !camera.held); end();
+
 	/* It is retried once per second; success drains and frees the owned buffer. */
 	begin(0); assert(uvc_video_prepare(FRAME_SIZE, &first) == 0);
 	fill(&first, FRAME_SIZE, 9); assert(uvc_video_submit(0) == 0);

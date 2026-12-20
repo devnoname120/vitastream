@@ -18,7 +18,7 @@ struct panel_api {
 	int (*set_brightness)(int value);
 };
 
-static struct vitastream_config config = {1, 1, 0, 1};
+static struct vitastream_config config = {1, 1, 0, 1, 1};
 static uint64_t next_power_tick;
 static int power_tick_result;
 static struct panel_api panel;
@@ -70,7 +70,7 @@ static int resolve_active_panel(void)
 
 static void create_default_config(void)
 {
-	static const char text[] = "screen=on\nspeakers=on\nlowmemory=off\nnosleep=on\n";
+	static const char text[] = "screen=on\nspeakers=on\nlowmemory=off\nnosleep=on\nserial=on\n";
 	size_t length = sizeof(text) - 1, written = 0;
 	/* An unsuccessful read must never truncate an existing configuration,
 	 * including one created between the read and this exclusive open. */
@@ -116,6 +116,7 @@ void vitastream_settings_load(void)
 	diagnostic_record("config local speakers on", config.speakers_on);
 	diagnostic_record("config lowmemory on", config.lowmemory_on);
 	diagnostic_record("config nosleep on", config.nosleep_on);
+	diagnostic_record("config serial on", config.serial_on);
 }
 
 int vitastream_settings_speakers_on(void)
@@ -126,6 +127,11 @@ int vitastream_settings_speakers_on(void)
 int vitastream_settings_lowmemory_on(void)
 {
 	return config.lowmemory_on;
+}
+
+int vitastream_settings_serial_on(void)
+{
+	return config.serial_on;
 }
 
 int vitastream_nosleep_update(int active)

@@ -39,6 +39,16 @@ typedef struct SceUdcdDeviceRequest {
 	void *physicalAddress;
 } SceUdcdDeviceRequest;
 
+typedef struct SceUdcdEP0DeviceRequest {
+	uint8_t bmRequestType;
+	uint8_t bRequest;
+	uint16_t wValue;
+	uint16_t wIndex;
+	uint16_t wLength;
+} SceUdcdEP0DeviceRequest;
+
+#define USB_ENDPOINT_OUT 0x00
+#define USB_ENDPOINT_IN 0x80
 #define SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_PHYCONT 1u
 #define SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT 2u
 #define SCE_UDCD_DEVICE_REQUEST_ATTR_PHYCONT 1u
@@ -65,7 +75,9 @@ SceUID ksceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type,
 int ksceKernelFreeMemBlock(SceUID id);
 int ksceKernelGetMemBlockBase(SceUID id, void **base);
 int ksceKernelGetPaddr(const void *addr, uintptr_t *paddr);
+int ksceUdcdClearFIFO(SceUdcdEndpoint *endpoint);
 int ksceUdcdReqSend(SceUdcdDeviceRequest *req);
+int ksceUdcdReqRecv(SceUdcdDeviceRequest *req);
 int ksceUdcdReqCancelAll(SceUdcdEndpoint *endpoint);
 
 #endif

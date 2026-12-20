@@ -436,7 +436,8 @@ static int uvc_udcd_process_request(int recipient, int arg, SceUdcdEP0DeviceRequ
 			break;
 #ifdef VITASTREAM_SERIAL
 		case SERIAL_CONTROL_INTERFACE:
-			serial_process_request(req);
+			if (vitastream_settings_serial_on())
+				serial_process_request(req);
 			break;
 #endif
 		}
@@ -1434,6 +1435,25 @@ static int uvc_thread(SceSize args, void *argp)
 	if (!uvc_thread_run)
 		return 0;
 	vitastream_settings_load();
+#ifdef VITASTREAM_SERIAL
+	if (!vitastream_settings_serial_on()) {
+		serial_init(NULL, NULL);
+		if (uvc_driver_registered) {
+			int unreg_ret = ksceUdcdUnregister(&uvc_udcd_driver);
+			diagnostic_record("unregister UDCD for serial=off", unreg_ret);
+			if (unreg_ret < 0)
+				return unreg_ret;
+			uvc_driver_registered = 0;
+		}
+		usb_descriptors_disable_serial();
+		uvc_udcd_driver.numEndpoints = UVC_SERIAL_DISABLED_ENDPOINTS;
+		int reg_ret = ksceUdcdRegister(&uvc_udcd_driver);
+		diagnostic_record("re-register UDCD for serial=off", reg_ret);
+		if (reg_ret < 0)
+			return reg_ret;
+		uvc_driver_registered = 1;
+	}
+#endif
 	/* Storage support is optional at boot. MtpIf can load later; absence
 	 * must not leave Sony MTP in control instead of starting capture. */
 	start_result = uvc_install_mtp_handoff();

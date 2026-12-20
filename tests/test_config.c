@@ -3,13 +3,20 @@
 #include <string.h>
 #include "config.h"
 
-static void parse_options(const char *text, int screen, int speakers, int lowmemory, int nosleep)
+static void parse_all_options(const char *text, int screen, int speakers,
+	int lowmemory, int nosleep, int serial)
 {
-	struct vitastream_config config = {7, 9, 11, 13};
+	struct vitastream_config config = {7, 9, 11, 13, 15};
 	assert(vitastream_config_parse(text, strlen(text), &config) == 0);
 	assert(config.screen_on == screen && config.speakers_on == speakers);
 	assert(config.lowmemory_on == lowmemory);
 	assert(config.nosleep_on == nosleep);
+	assert(config.serial_on == serial);
+}
+
+static void parse_options(const char *text, int screen, int speakers, int lowmemory, int nosleep)
+{
+	parse_all_options(text, screen, speakers, lowmemory, nosleep, 1);
 }
 
 static void parse_all(const char *text, int screen, int speakers, int lowmemory)
@@ -46,26 +53,33 @@ int main(void)
 	parse_options("nosleep=1\nlowmemory=on", 1, 1, 1, 1);
 	parse_options("nosleep=0", 1, 1, 0, 0);
 	parse_options("nosleep=on\nnosleep=off", 1, 1, 0, 0);
+	parse_all_options("serial=off", 1, 1, 0, 1, 0);
+	parse_all_options("SeRiAl = ON # CDC port", 1, 1, 0, 1, 1);
+	parse_all_options("serial=0\nlowmemory=on", 1, 1, 1, 1, 0);
+	parse_all_options("serial=1", 1, 1, 0, 1, 1);
+	parse_all_options("serial=on\nserial=off", 1, 1, 0, 1, 0);
 	const char *invalid[] = {"screen", "screen=", "screen=yes", "screen=on=off",
 		"speaker=on", "micro=on", "screen=off\nspeakers=invalid", "=on",
 		"lowmemory=2", "lowmemory=yes", "lowmemory=on\nscreen=broken",
-		"nosleep=2", "nosleep=yes", "nosleep=off\nscreen=broken"};
+		"nosleep=2", "nosleep=yes", "nosleep=off\nscreen=broken",
+		"serial=2", "serial=yes", "serial=off\nscreen=broken"};
 	for (unsigned int i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
-		struct vitastream_config config = {7, 9, 11, 13};
+		struct vitastream_config config = {7, 9, 11, 13, 15};
 		assert(vitastream_config_parse(invalid[i], strlen(invalid[i]), &config) < 0);
 		assert(config.screen_on == 7 && config.speakers_on == 9);
 		assert(config.lowmemory_on == 11);
 		assert(config.nosleep_on == 13);
+		assert(config.serial_on == 15);
 	}
 	char data[VITASTREAM_CONFIG_MAX_SIZE + 1];
 	memset(data, ' ', sizeof(data));
-	struct vitastream_config config = {7, 9, 11, 13};
+	struct vitastream_config config = {7, 9, 11, 13, 15};
 	assert(vitastream_config_parse(data, VITASTREAM_CONFIG_MAX_SIZE, &config) == 0);
 	assert(vitastream_config_parse(data, sizeof(data), &config) < 0);
 	data[10] = 0;
 	assert(vitastream_config_parse(data, 20, &config) < 0);
 	assert(vitastream_config_parse(NULL, 0, &config) < 0);
 	assert(vitastream_config_parse("", 0, NULL) < 0);
-	puts("config: screen, speakers, lowmemory, nosleep, defaults and atomic parsing passed");
+	puts("config: screen, speakers, lowmemory, nosleep, serial, defaults and atomic parsing passed");
 	return 0;
 }

@@ -44,6 +44,9 @@ int serial_process_request(const SceUdcdEP0DeviceRequest *req)
 	static SceUdcdDeviceRequest request;
 	static SceUdcdEndpoint control = {USB_ENDPOINT_OUT, 0, 0, 0};
 
+	if (!out_endpoint || !in_endpoint)
+		return 0;
+
 	if (req->bRequest != CDC_SET_LINE_CODING && req->bRequest != CDC_GET_LINE_CODING)
 		return 0;
 

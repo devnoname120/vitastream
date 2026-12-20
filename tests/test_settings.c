@@ -136,7 +136,8 @@ static void test_config_creation(void)
 	vitastream_settings_load();
 	assert(vitastream_settings_speakers_on());
 	assert(!vitastream_settings_lowmemory_on());
-	assert(!strcmp(mock.created, "screen=on\nspeakers=on\nlowmemory=off\nnosleep=on\n"));
+	assert(vitastream_settings_serial_on());
+	assert(!strcmp(mock.created, "screen=on\nspeakers=on\nlowmemory=off\nnosleep=on\nserial=on\n"));
 	assert(mock.creates == 1 && mock.writes == 1 && mock.create_closes == 1);
 	assert(!mock.reads && !mock.closes);
 	vitastream_settings_load();
@@ -145,7 +146,7 @@ static void test_config_creation(void)
 	memset(&mock, 0, sizeof(mock));
 	mock.write_limit = 3;
 	vitastream_settings_load();
-	assert(!strcmp(mock.created, "screen=on\nspeakers=on\nlowmemory=off\nnosleep=on\n"));
+	assert(!strcmp(mock.created, "screen=on\nspeakers=on\nlowmemory=off\nnosleep=on\nserial=on\n"));
 	assert(mock.writes > 1 && mock.create_closes == 1);
 
 	memset(&mock, 0, sizeof(mock));
@@ -170,9 +171,13 @@ static void test_config_creation(void)
 	assert(!vitastream_settings_speakers_on() && !mock.creates && !mock.writes);
 	assert(!strcmp(mock.text, "screen=off\nspeakers=off\n"));
 	assert(!vitastream_settings_lowmemory_on()); /* older config retains default */
-	mock.text = "screen=off\nspeakers=off\nlowmemory=on\n";
+	assert(vitastream_settings_serial_on()); /* older config retains default */
+	mock.text = "screen=off\nspeakers=off\nlowmemory=on\nserial=off\n";
 	vitastream_settings_load();
-	assert(vitastream_settings_lowmemory_on() && !mock.creates && !mock.writes);
+	assert(vitastream_settings_lowmemory_on() && !vitastream_settings_serial_on() && !mock.creates && !mock.writes);
+	mock.text = "serial=on\n";
+	vitastream_settings_load();
+	assert(vitastream_settings_serial_on() && !mock.creates && !mock.writes);
 	mock.text = "screen=off\nspeakers=off\n";
 	mock.fail_read = 1;
 	vitastream_settings_load();

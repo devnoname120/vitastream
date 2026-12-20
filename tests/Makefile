@@ -23,7 +23,7 @@ $(BUILD_DIR)/video-camera: test_video_camera.c test_video.c ../src/video.c ../in
 $(BUILD_DIR)/video-camera-backend: test_video_camera_backend.c ../src/video_camera.c ../include/video_camera.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SANITIZERS) -pthread -Istubs -I../include -DUVC_VIDEO_CAMERA_BORROW test_video_camera_backend.c -o $@
 
-test: $(BUILD_DIR)/video-double $(BUILD_DIR)/video-single $(BUILD_DIR)/video-kernel-pool $(BUILD_DIR)/video-camera $(BUILD_DIR)/video-camera-backend $(BUILD_DIR)/shutdown $(BUILD_DIR)/pacing $(BUILD_DIR)/firmware $(BUILD_DIR)/startup $(BUILD_DIR)/conversion $(BUILD_DIR)/usb-recovery $(BUILD_DIR)/usb-start $(BUILD_DIR)/audio-backend $(BUILD_DIR)/config $(BUILD_DIR)/settings-oled $(BUILD_DIR)/settings-lcd $(BUILD_DIR)/audio-relay $(BUILD_DIR)/audio-route
+test: $(BUILD_DIR)/video-double $(BUILD_DIR)/video-single $(BUILD_DIR)/video-kernel-pool $(BUILD_DIR)/video-camera $(BUILD_DIR)/video-camera-backend $(BUILD_DIR)/shutdown $(BUILD_DIR)/pacing $(BUILD_DIR)/firmware $(BUILD_DIR)/startup $(BUILD_DIR)/conversion $(BUILD_DIR)/usb-recovery $(BUILD_DIR)/usb-start $(BUILD_DIR)/audio-backend $(BUILD_DIR)/config $(BUILD_DIR)/settings-oled $(BUILD_DIR)/settings-lcd $(BUILD_DIR)/audio-relay $(BUILD_DIR)/audio-route $(BUILD_DIR)/serial
 	$(BUILD_DIR)/video-double
 	$(BUILD_DIR)/video-single
 	$(BUILD_DIR)/usb-descriptors
@@ -44,6 +44,10 @@ test: $(BUILD_DIR)/video-double $(BUILD_DIR)/video-single $(BUILD_DIR)/video-ker
 	$(BUILD_DIR)/settings-lcd
 	$(BUILD_DIR)/audio-relay
 	$(BUILD_DIR)/audio-route
+	$(BUILD_DIR)/serial
+
+$(BUILD_DIR)/serial: test_serial.c ../src/serial.c ../include/serial.h ../include/usb_descriptors.h ../include/uac.h ../include/uvc.h ../include/video.h stubs/vita_test_kernel.h stubs/psp2kern/kernel/cpu.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(SANITIZERS) -Istubs -I../include test_serial.c ../src/serial.c -o $@
 
 $(BUILD_DIR)/audio-route: test_audio_route.c ../src/audio_route.c ../include/audio_route.h stubs/taihen.h stubs/psp2kern/kernel/threadmgr/fast_mutex.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SANITIZERS) -pthread -Istubs -I../include test_audio_route.c -o $@

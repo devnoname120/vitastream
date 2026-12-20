@@ -155,10 +155,12 @@ Both Vita archives contain a file named `vitastream.skprx`. Install only one.
 
 ### Serial port
 
-The device also has a CDC ACM serial port, which other kernel plugins can use
-to exchange data with the host while it streams: see `include/serial.h`. A
-plugin finds the functions with `module_get_export_func` and sends its own
-requests to the two endpoints. Nothing happens on the port otherwise.
+In the standard webcam build, the device also has a CDC ACM serial port, which
+other kernel plugins can use to exchange data with the host while it streams:
+see `include/serial.h`. A plugin finds the functions with
+`module_get_export_func` and sends its own requests to the two endpoints.
+Nothing happens on the port otherwise. It is enabled by default and can be
+omitted from the USB descriptors with `serial=off` in `vitastream.cfg`.
 
 ### Video pipeline
 
@@ -233,13 +235,14 @@ They do not replace device tests of IFTU, USB timing, or simultaneous audio.
 ### Configuration
 
 The plugin automatically creates `ur0:/tai/vitastream.cfg` on startup when it
-is missing. Screen, speakers and `nosleep` default to on; low-memory mode defaults to off:
+is missing. Screen, speakers, `nosleep` and `serial` default to on; low-memory mode defaults to off:
 
 ```ini
 screen=on
 speakers=on
 lowmemory=off
 nosleep=on
+serial=on
 ```
 
 - `screen=off` turns off the local OLED/LCD panel while the host captures video
@@ -262,11 +265,15 @@ nosleep=on
   timers from expiring. Normal idle behavior resumes after capture stops.
   Manual sleep remains available. `nosleep=off` leaves the suspend policy alone. `1` and `0` are
   also accepted for this option.
+- `serial=on` exposes the USB CDC ACM serial port alongside video and audio in
+  the standard webcam build. `serial=off` omits the CDC serial interface and
+  endpoints from the USB descriptors without affecting video or audio streaming.
+  `1` and `0` are also accepted for this option.
 
 The file is read on plugin startup; reboot after editing it. `#` and `;` start
 comments. Keys and `on`/`off` values are case-insensitive. Existing files are
 preserved. Files without `lowmemory` use its default of off; files without
-`nosleep` use its default of on. An unreadable or invalid file uses these same
+`nosleep` or `serial` use their default of on. An unreadable or invalid file uses these same
 defaults. The same defaults apply if the file cannot be created.
 
 **Installation**:

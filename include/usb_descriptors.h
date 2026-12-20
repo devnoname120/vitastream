@@ -463,6 +463,8 @@ struct SceUdcdEndpointDescriptor endpdesc_hi[] = {
 		USB_ENDPOINT_TYPE_INTERRUPT,
 		16,				/* wMaxPacketSize */
 		0x09,				/* bInterval */
+		NULL,
+		0
 	},
 	{
 		USB_DT_ENDPOINT_SIZE,
@@ -471,6 +473,8 @@ struct SceUdcdEndpointDescriptor endpdesc_hi[] = {
 		USB_ENDPOINT_TYPE_BULK,
 		0x200,				/* wMaxPacketSize */
 		0x00,				/* bInterval */
+		NULL,
+		0
 	},
 	{
 		USB_DT_ENDPOINT_SIZE,
@@ -479,6 +483,8 @@ struct SceUdcdEndpointDescriptor endpdesc_hi[] = {
 		USB_ENDPOINT_TYPE_BULK,
 		0x200,				/* wMaxPacketSize */
 		0x00,				/* bInterval */
+		NULL,
+		0
 	},
 #endif
 	{
@@ -712,6 +718,8 @@ struct SceUdcdEndpointDescriptor endpdesc_full[] = {
 		USB_ENDPOINT_TYPE_INTERRUPT,
 		16,				/* wMaxPacketSize */
 		0x10,				/* bInterval */
+		NULL,
+		0
 	},
 	{
 		USB_DT_ENDPOINT_SIZE,
@@ -720,6 +728,8 @@ struct SceUdcdEndpointDescriptor endpdesc_full[] = {
 		USB_ENDPOINT_TYPE_BULK,
 		0x40,				/* wMaxPacketSize */
 		0x00,				/* bInterval */
+		NULL,
+		0
 	},
 	{
 		USB_DT_ENDPOINT_SIZE,
@@ -728,6 +738,8 @@ struct SceUdcdEndpointDescriptor endpdesc_full[] = {
 		USB_ENDPOINT_TYPE_BULK,
 		0x40,				/* wMaxPacketSize */
 		0x00,				/* bInterval */
+		NULL,
+		0
 	},
 #endif
 	{
@@ -888,3 +900,24 @@ struct SceUdcdConfiguration config_full = {
 	&interdesc_full[0],
 	&endpdesc_full[0]
 };
+
+#ifdef VITASTREAM_SERIAL
+#define UVC_SERIAL_DISABLED_ENDPOINTS 3
+
+static inline void usb_descriptors_disable_serial(void)
+{
+	interface.numInterfaces = 4;
+	devdesc_hi.bcdDevice = 0x0100;
+	devdesc_full.bcdDevice = 0x0100;
+	endpdesc_hi[1].extraLength = sizeof(audio_endpoint_descriptors) - SERIAL_IAD_BYTES;
+	endpdesc_full[1].extraLength = sizeof(audio_endpoint_descriptors) - SERIAL_IAD_BYTES;
+	endpdesc_hi[2] = (struct SceUdcdEndpointDescriptor){0};
+	endpdesc_full[2] = (struct SceUdcdEndpointDescriptor){0};
+	interdesc_hi[5] = (struct SceUdcdInterfaceDescriptor){0};
+	interdesc_full[5] = (struct SceUdcdInterfaceDescriptor){0};
+	confdesc_hi.wTotalLength = UAC_CONFIG_DESCRIPTOR_LENGTH - SERIAL_IAD_BYTES;
+	confdesc_hi.bNumInterfaces = 4;
+	confdesc_full.wTotalLength = UAC_CONFIG_DESCRIPTOR_LENGTH - SERIAL_IAD_BYTES;
+	confdesc_full.bNumInterfaces = 4;
+}
+#endif

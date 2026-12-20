@@ -125,7 +125,7 @@ The standard webcam offers these modes.
 
 **Download**:
 
-* [Version 2.3 downloads](https://github.com/devnoname120/vitastream/releases/tag/v2.3)
+* [Version 2.4 downloads](https://github.com/devnoname120/vitastream/releases/tag/v2.4)
 
 Use `vitastream.skprx` for normal operation. The plugin creates
 `ur0:/tai/vitastream.cfg` on startup if it is missing, with the local screen and

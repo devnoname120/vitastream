@@ -2,7 +2,7 @@ vitastream:
   attributes: 0
   version:
     major: 2
-    minor: 4
+    minor: 5
   main:
     start: module_start
     stop: module_stop

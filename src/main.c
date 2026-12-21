@@ -49,15 +49,23 @@
 #define UVC_DRIVER_NAME			"vitastream"
 #define UVC_USB_PID			0x1337
 
+#define SCE_UDCD_FOR_DRIVER_NID 0xBC05A8FB
+#define SCE_UDCD_STOP_CURRENT_INTERNAL_NID 0x0F3595AE
+
 #define SCE_MTP_IF_FOR_DRIVER_NID		0x73309DFE
 #define SCE_MTP_IF_STOP_DRIVER_NID	0xFDF8C3C0
 #define SCE_MTP_IF_START_DRIVER_NID	0xCB685AC0
+#define SCE_USB_MTP_FOR_DRIVER_NID 0xF0122DB1
+#define SCE_USB_MTP_STOP_SERVICE_NID 0x08CD359F
+#define SCE_USB_MTP_START_SERVICE_NID 0x6FC97594
 
 #define SCE_DISPLAY_PIXELFORMAT_BGRA5551 0x50000000
 
 /* Exported by the pinned SDK, but its older sysmem header omits this ABI. */
 int ksceKernelProcModeVAtoPA(SceUID pid, SceUInt32 permission,
 	const void *va, void **pa);
+int module_get_offset(SceUID pid, SceUID modid, int segment_index,
+	size_t offset, uintptr_t *address);
 int module_get_export_func(SceUID pid, const char *module_name,
 	uint32_t library_nid, uint32_t function_nid, uintptr_t *function);
 
@@ -127,6 +135,9 @@ static atomic_int g_mtp_stop_hook_uid = ATOMIC_VAR_INIT(MTP_HOOK_IDLE);
 static tai_hook_ref_t g_mtp_stop_hook_ref;
 static atomic_int g_mtp_start_hook_uid = ATOMIC_VAR_INIT(MTP_HOOK_IDLE);
 static tai_hook_ref_t g_mtp_start_hook_ref;
+static atomic_uintptr_t g_mtp_stop_return_pc, g_mtp_start_return_pc;
+static atomic_int g_udcd_stop_current_hook_uid = ATOMIC_VAR_INIT(MTP_HOOK_IDLE);
+static tai_hook_ref_t g_udcd_stop_current_hook_ref;
 static SceKernelFastMutex g_usb_handoff_mutex;
 static int g_usb_handoff_mutex_initialized;
 enum { UVC_EVENT_USB_YIELDED = 2 };
@@ -642,6 +653,13 @@ static void uvc_apply_audio_control(void)
 		uac_audio_request_stop();
 }
 
+static unsigned int uvc_usb_caller_cpsr(void)
+{
+	unsigned int cpsr;
+	__asm__ volatile("mrs %0, cpsr" : "=r"(cpsr));
+	return cpsr;
+}
+
 static int uvc_complete_usb_handoff(void)
 {
 	if (uvc_usb_yield_complete)
@@ -689,13 +707,45 @@ static int uvc_vitashell_usb_request(void)
 		memcmp(title_id, "VITASHELL", sizeof("VITASHELL")) == 0;
 }
 
-static int mtp_stop_for_external_owner(int kind)
+/* Resolve the native kind=1 wrapper's return PC without patching its Thumb
+ * prologue. taiHEN's bundled relocator mishandles its BLX-immediate call.
+ * The import hooks below must accept only this callsite, not MtpIf's other
+ * internal cleanup callers. Unknown or already modified wrappers stay untouched. */
+static int uvc_mtp_wrapper_return_pc(uint32_t nid, uintptr_t *return_pc)
 {
-	/* Hook the storage-facing MtpIf wrapper, not the shared low-level MTP
-	 * stop used during application/power transitions. */
-	if (kind != 1 || !uvc_thread_run || !uvc_vitashell_usb_request())
-		return TAI_CONTINUE(int, g_mtp_stop_hook_ref, kind);
-	ksceKernelLockFastMutex(&g_usb_handoff_mutex);
+	tai_module_info_t info = {0};
+	uintptr_t text, entry, end;
+	uint16_t code[6];
+	static const unsigned char prefix[] = {0x01, 0x28, 0x08, 0xB5, 0x02, 0xD1};
+	info.size = sizeof(info);
+	int ret = taiGetModuleInfoForKernel(KERNEL_PID, "SceMtpIfDriver", &info);
+	if (ret < 0)
+		return ret;
+	ret = module_get_offset(KERNEL_PID, info.modid, 0, 0, &text);
+	if (ret < 0)
+		return ret;
+	ret = module_get_export_func(KERNEL_PID, "SceMtpIfDriver",
+		SCE_MTP_IF_FOR_DRIVER_NID, nid, &entry);
+	if (ret < 0)
+		return ret;
+	if (!(entry & 1u))
+		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+	entry &= ~(uintptr_t)1;
+	if (!text || entry < text || entry > UINTPTR_MAX - sizeof(code) ||
+	    module_get_offset(KERNEL_PID, info.modid, 0,
+		entry - text + sizeof(code), &end) < 0 || end != entry + sizeof(code))
+		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+	memcpy(code, (const void *)entry, sizeof(code));
+	if (memcmp(code, prefix, sizeof(prefix)) || code[5] != 0xBD08u ||
+	    (code[3] & 0xF800u) != 0xF000u || (code[4] & 0xD001u) != 0xC000u)
+		return SCE_UDCD_ERROR_INVALID_ARGUMENT;
+	*return_pc = entry + 10; /* Immediately after the checked BLX. */
+	return 0;
+}
+
+/* Caller holds g_usb_handoff_mutex across preparation/native transition. */
+static int uvc_prepare_usb_handoff(void)
+{
 	int ret;
 	/* Also honour requests arriving just before uvc_start: the worker's
 	 * yielded gates must prevent a late activation after storage takes over. */
@@ -711,12 +761,75 @@ static int mtp_stop_for_external_owner(int kind)
 	ksceKernelSetEventFlag(uvc_event_flag_id, 1);
 	if (!uvc_usb_yield_complete) {
 		SceUInt32 timeout = 3000000;
+		diagnostic_record("USB handoff wait begin", 0);
 		ret = ksceKernelWaitEventFlag(uvc_event_flag_id, UVC_EVENT_USB_YIELDED,
 			SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR_PAT, NULL, &timeout);
-		if (ret < 0)
-			goto out;
+		diagnostic_record("USB handoff wait result", ret);
+		if (ret < 0) {
+			/* Reclaim an idle bus if preparation finishes after this caller. */
+			uvc_usb_resume_pending = 1;
+			ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+			return ret;
+		}
 	}
-	ret = TAI_CONTINUE(int, g_mtp_stop_hook_ref, kind);
+	return 0;
+}
+
+static int uvc_vitashell_usb_module_caller(uintptr_t caller)
+{
+	tai_module_info_t info = {0};
+	uintptr_t text, checked;
+	info.size = sizeof(info);
+	if (taiGetModuleInfoForKernel(KERNEL_PID, "VitaShellUsbDevice", &info) < 0)
+		return 0;
+	if (module_get_offset(KERNEL_PID, info.modid, 0, 0, &text) < 0 || !text || caller < text)
+		return 0;
+	/* taiHEN accepts the exclusive end. Require one byte beyond caller. */
+	return module_get_offset(KERNEL_PID, info.modid, 0, caller - text + 1, &checked) >= 0 &&
+		checked == caller + 1;
+}
+
+static int udcd_stop_current_for_external_owner(int bus)
+{
+	uintptr_t caller = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1;
+	if (bus != 2 || !uvc_thread_run)
+		return TAI_CONTINUE(int, g_udcd_stop_current_hook_ref, bus);
+	unsigned int cpsr = uvc_usb_caller_cpsr();
+	unsigned int mode = cpsr & 0x1Fu;
+	/* Module lookups and worker waits require ordinary thread context. */
+	if ((cpsr & 0x80u) || (mode != 0x13u && mode != 0x1Fu))
+		return TAI_CONTINUE(int, g_udcd_stop_current_hook_ref, bus);
+	if (!uvc_vitashell_usb_module_caller(caller))
+		return TAI_CONTINUE(int, g_udcd_stop_current_hook_ref, bus);
+	int ret = ksceKernelLockFastMutex(&g_usb_handoff_mutex);
+	if (ret < 0)
+		return ret;
+	ret = uvc_prepare_usb_handoff();
+	if (ret >= 0) {
+		diagnostic_record("USB early native stop-current begin", 0);
+		ret = TAI_CONTINUE(int, g_udcd_stop_current_hook_ref, bus);
+		diagnostic_record("USB early native stop-current result", ret);
+	}
+	ksceKernelUnlockFastMutex(&g_usb_handoff_mutex);
+	return ret;
+}
+
+static int mtp_stop_for_external_owner(void)
+{
+	uintptr_t caller = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1;
+	/* The unchanged native wrapper already validated kind=1. */
+	if (caller != atomic_load(&g_mtp_stop_return_pc) ||
+	    !uvc_thread_run || !uvc_vitashell_usb_request())
+		return TAI_CONTINUE(int, g_mtp_stop_hook_ref);
+	int ret = ksceKernelLockFastMutex(&g_usb_handoff_mutex);
+	if (ret < 0)
+		return ret;
+	ret = uvc_prepare_usb_handoff();
+	if (ret < 0)
+		goto out;
+	diagnostic_record("USB native MTP stop begin", 0);
+	ret = TAI_CONTINUE(int, g_mtp_stop_hook_ref);
+	diagnostic_record("USB native MTP stop result", ret);
 	/* Taking UVC over stopped the underlying MTP driver directly, leaving
 	 * Sony's service-level started flag intact. Restore just its backend if
 	 * necessary so its own Stop can finish normal bookkeeping. No activate
@@ -728,21 +841,30 @@ static int mtp_stop_for_external_owner(int kind)
 		if (ret >= 0 || ret == SCE_UDCD_ERROR_INVALID_ARGUMENT) {
 			ret = ksceUdcdStart("USB_MTP_Driver", 0, NULL);
 			if (ret >= 0)
-				ret = TAI_CONTINUE(int, g_mtp_stop_hook_ref, kind);
+				ret = TAI_CONTINUE(int, g_mtp_stop_hook_ref);
 		}
 	}
 out:
+	/* VitaShell accepts the native already-stopped result and starts storage. */
+	if (ret < 0 && ret != (int)0x8054360C) {
+		uvc_usb_resume_pending = 1;
+		ksceKernelSetEventFlag(uvc_event_flag_id, 1);
+	}
 	diagnostic_record("external MTP stop result", ret);
 	ksceKernelUnlockFastMutex(&g_usb_handoff_mutex);
 	return ret;
 }
 
-static int mtp_start_after_external_owner(int kind)
+static int mtp_start_after_external_owner(void)
 {
-	if (kind != 1 || !uvc_thread_run || !uvc_vitashell_usb_request())
-		return TAI_CONTINUE(int, g_mtp_start_hook_ref, kind);
-	ksceKernelLockFastMutex(&g_usb_handoff_mutex);
-	int ret = TAI_CONTINUE(int, g_mtp_start_hook_ref, kind);
+	uintptr_t caller = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1;
+	if (caller != atomic_load(&g_mtp_start_return_pc) ||
+	    !uvc_thread_run || !uvc_vitashell_usb_request())
+		return TAI_CONTINUE(int, g_mtp_start_hook_ref);
+	int ret = ksceKernelLockFastMutex(&g_usb_handoff_mutex);
+	if (ret < 0)
+		return ret;
+	ret = TAI_CONTINUE(int, g_mtp_start_hook_ref);
 	if (uvc_usb_yielded) {
 		/* VitaShell calls this after storage Stop succeeds, including with
 		 * the cable unplugged. Retain intent even if MTP cannot activate:
@@ -767,23 +889,41 @@ static int uvc_install_mtp_handoff(void)
 			goto failed;
 		g_usb_handoff_mutex_initialized = 1;
 	}
+	uintptr_t stop_return_pc, start_return_pc;
+	ret = uvc_mtp_wrapper_return_pc(SCE_MTP_IF_STOP_DRIVER_NID, &stop_return_pc);
+	if (ret < 0)
+		goto failed;
+	ret = uvc_mtp_wrapper_return_pc(SCE_MTP_IF_START_DRIVER_NID, &start_return_pc);
+	if (ret < 0)
+		goto failed;
+	atomic_store(&g_mtp_stop_return_pc, stop_return_pc);
+	atomic_store(&g_mtp_start_return_pc, start_return_pc);
+	/* VitaShell's kernel module stops the bus before its MtpIf call. */
+	if (atomic_load(&g_udcd_stop_current_hook_uid) < 0) {
+		ret = taiHookFunctionExportForKernel(KERNEL_PID, &g_udcd_stop_current_hook_ref,
+			"SceUdcd", SCE_UDCD_FOR_DRIVER_NID,
+			SCE_UDCD_STOP_CURRENT_INTERNAL_NID, udcd_stop_current_for_external_owner);
+		if (ret < 0)
+			goto failed;
+		atomic_store(&g_udcd_stop_current_hook_uid, ret);
+	}
 	/* Install restoration first. If Stop publication needs a retry, the
 	 * existing Start hook remains valid and the module remains resident. */
 	if (atomic_load(&g_mtp_start_hook_uid) < 0) {
-		ret = taiHookFunctionExportForKernel(KERNEL_PID, &g_mtp_start_hook_ref,
-			"SceMtpIfDriver", SCE_MTP_IF_FOR_DRIVER_NID,
-			SCE_MTP_IF_START_DRIVER_NID, mtp_start_after_external_owner);
+		ret = taiHookFunctionImportForKernel(KERNEL_PID, &g_mtp_start_hook_ref,
+			"SceMtpIfDriver", SCE_USB_MTP_FOR_DRIVER_NID,
+			SCE_USB_MTP_START_SERVICE_NID, mtp_start_after_external_owner);
 		if (ret < 0)
 			goto failed;
 		atomic_store(&g_mtp_start_hook_uid, ret);
 	}
-	ret = taiHookFunctionExportForKernel(KERNEL_PID, &g_mtp_stop_hook_ref,
-		"SceMtpIfDriver", SCE_MTP_IF_FOR_DRIVER_NID,
-		SCE_MTP_IF_STOP_DRIVER_NID, mtp_stop_for_external_owner);
+	ret = taiHookFunctionImportForKernel(KERNEL_PID, &g_mtp_stop_hook_ref,
+		"SceMtpIfDriver", SCE_USB_MTP_FOR_DRIVER_NID,
+		SCE_USB_MTP_STOP_SERVICE_NID, mtp_stop_for_external_owner);
 	if (ret < 0)
 		goto failed;
 	atomic_store(&g_mtp_stop_hook_uid, ret);
-	diagnostic_record("install VitaShell MtpIf handoff hooks", 0);
+	diagnostic_record("install VitaShell MtpIf import handoff hooks", 0);
 	return 0;
 failed:
 	atomic_store(&g_mtp_stop_hook_uid, MTP_HOOK_IDLE);
@@ -792,7 +932,8 @@ failed:
 
 static int uvc_usb_prepare_unload(void)
 {
-	if (atomic_load(&g_mtp_start_hook_uid) >= 0)
+	if (atomic_load(&g_mtp_start_hook_uid) >= 0 ||
+	    atomic_load(&g_udcd_stop_current_hook_uid) >= 0)
 		return SCE_KERNEL_STOP_FAIL;
 	int expected = MTP_HOOK_IDLE;
 	return atomic_compare_exchange_strong(&g_mtp_stop_hook_uid, &expected, MTP_HOOK_CLOSING) ||
@@ -1710,7 +1851,6 @@ static SceUID g_udcd_config_hook_uid = -1;
 static tai_hook_ref_t g_udcd_config_hook_ref;
 
 #ifdef VITASTREAM_OBS_USB
-int module_get_offset(SceUID pid, SceUID modid, int segment_index, size_t offset, uintptr_t *address);
 static SceUID g_dispatch_uid = -1;
 static tai_hook_ref_t g_dispatch_ref;
 static uintptr_t g_udcd_bus2;
@@ -1771,6 +1911,8 @@ int module_start(SceSize argc, const void *args)
 
 	diagnostic_reset();
 	diagnostic_record("module_start entered", 0);
+	diagnostic_record("USB early handoff schema", 1);
+	diagnostic_record("USB MTP import schema", 1);
 	ret = firmware_prepare(&udcd_modid);
 	diagnostic_record("firmware compatibility", ret);
 	if (ret < 0)
